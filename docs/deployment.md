@@ -34,3 +34,7 @@ docker compose up --build
 ## 4. Clinical Safety Before Any Real Patient Use
 
 Local development defaults to `DEMO_MODE=true`; `render.yaml` sets `DEMO_MODE=false` for deployment. The attribute model is now trained on SurgWound (686 real images, CC-BY-SA 4.0; test macro-F1 0.423 — see README "Honest results"), but this remains a decision-support prototype. Before any real patient pilot: keep `DEMO_MODE` off, add email-verified auth, enforce HTTPS, complete institutional ethics approval, recalibrate the OOD gate on real non-wound photos, obtain external validation (e.g. REDSCAR), and review Tamil/Hindi translations.
+
+> Auto-deploy: Vercel project `wound-ai-platform` is Git-connected to
+> `Bharathpriyan04/woundai` (production branch `main`, root directory
+> `frontend`); pushes to `main` deploy automatically. Verified 2026-12-27.
