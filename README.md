@@ -12,6 +12,26 @@ comparison, and doctor-ready PDF reports.
 > healthcare professional for medical decisions. Reported symptoms always
 > override a reassuring image analysis.
 
+## Live demo
+
+- **Frontend (Vercel):** https://wound-ai-platform.vercel.app
+- **Backend API (Render):** https://woundai-backend-3sb4.onrender.com
+  (health: https://woundai-backend-3sb4.onrender.com/api/v1/health)
+- **Source:** https://github.com/Bharathpriyan04/woundai
+- **Model checkpoints:** [Release `models-v1`](https://github.com/Bharathpriyan04/woundai/releases/tag/models-v1)
+  (downloaded into the backend Docker image at build time)
+
+**Free-tier limits of the live demo (honest):** the Render backend
+sleeps when idle, so the first request after a pause takes ~50 s
+(cold start); a single analyze request then takes ~10–17 s. The
+512 MB free instance runs in **low-memory mode**: the SurgWound
+attribute model, calibration, differential, quality/OOD gates, and PDF
+reports work, but the legacy segmentation/Grad-CAM overlays are skipped
+(they run in local/full deployments). Data is stored in **ephemeral
+SQLite** and resets on every redeploy/restart — do not store anything
+real in the demo. This remains a decision-support prototype, not a
+medical device.
+
 ## What it does
 
 - **Photo quality gate with retake guidance** — blurry, very dark,
@@ -162,9 +182,13 @@ external PostgreSQL URL for persistence; health check
 `/api/v1/health`; set `CORS_ORIGINS` to your real frontend origin in the
 Render dashboard — it is `sync: false`, never committed; `DEMO_MODE`
 defaults to `false`), frontend on Vercel (`frontend/vercel.json`,
-`VITE_API_URL` pointing at the backend). The Docker image copies
-`trained_models/` in, so `final_best.pt` (~17 MB) ships inside the image
-built from this repository — ensure it is present in the deploy context.
+`VITE_API_URL` pointing at the backend). Checkpoint binaries are not in
+git; the Docker build downloads them from the
+[`models-v1` GitHub Release](https://github.com/Bharathpriyan04/woundai/releases/tag/models-v1)
+(`final_best.pt` ~17 MB plus the three legacy assistive checkpoints).
+Live URLs and free-tier limits are listed under "Live demo" above;
+pushing to `main` auto-deploys both the Vercel frontend and the Render
+backend.
 
 ## Dataset attribution
 
