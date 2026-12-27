@@ -7,6 +7,7 @@ trained_models/surgwound_v1/config.json. Decision-support only.
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.models import efficientnet_b0
+# torchvision is deliberately NOT imported: it costs ~88MB RSS, which
+# matters on a 512MB host. _EfficientNetB0Features below mirrors
+# torchvision's efficientnet_b0 feature stack exactly (same module tree /
+# state_dict keys, verified numerically against torchvision in tests).
 
 IMG_SIZE = 224
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -37,6 +41,26 @@ WEAK_HEADS = {"exudate", "edema", "closure", "location"}
 DISCLAIMER = ("Educational decision-support prototype, not a diagnosis. "
               "Seek clinician review for concerning signs.")
 URGENCY_ORDER = {"green": 0, "yellow": 1, "red": 2}
+
+
+def low_memory_enabled() -> bool:
+    """LOW_MEMORY=true trims inference for 512MB hosts (Render free):
+    single torch thread, 1-view instead of 5-view TTA, legacy assistive
+    models not loaded. Unset/false = full local behaviour."""
+    return os.environ.get("LOW_MEMORY", "").strip().lower() in ("1", "true", "yes")
+
+
+def apply_low_memory_torch_settings() -> None:
+    if not low_memory_enabled():
+        return
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 URGENCY_GUIDANCE = {
     "green": "Home care — keep monitoring, photograph again in 2 days.",
     "yellow": "Clinic visit within 48 hours.",
@@ -45,15 +69,71 @@ URGENCY_GUIDANCE = {
 }
 
 
+def _conv_bn_act(cin, cout, k, stride=1, groups=1, act=True):
+    layers = [nn.Conv2d(cin, cout, k, stride, padding=(k - 1) // 2,
+                        groups=groups, bias=False),
+              nn.BatchNorm2d(cout)]
+    if act:
+        layers.append(nn.SiLU(inplace=True))
+    return nn.Sequential(*layers)
+
+
+class _SqueezeExcitation(nn.Module):
+    def __init__(self, cin, squeeze):
+        super().__init__()
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        self.fc1 = nn.Conv2d(cin, squeeze, 1)
+        self.fc2 = nn.Conv2d(squeeze, cin, 1)
+
+    def forward(self, x):
+        s = self.avgpool(x)
+        s = F.silu(self.fc1(s), inplace=True)
+        s = torch.sigmoid(self.fc2(s))
+        return x * s
+
+
+class _MBConv(nn.Module):
+    def __init__(self, cin, cout, kernel, stride, expand):
+        super().__init__()
+        self.use_res_connect = stride == 1 and cin == cout
+        expanded = cin * expand
+        layers = []
+        if expanded != cin:
+            layers.append(_conv_bn_act(cin, expanded, 1))
+        layers.append(_conv_bn_act(expanded, expanded, kernel, stride,
+                                   groups=expanded))
+        layers.append(_SqueezeExcitation(expanded, max(1, cin // 4)))
+        layers.append(_conv_bn_act(expanded, cout, 1, act=False))
+        self.block = nn.Sequential(*layers)
+
+    def forward(self, x):
+        out = self.block(x)
+        return x + out if self.use_res_connect else out
+
+
+def _efficientnet_b0_features() -> nn.Sequential:
+    # (in, out, kernel, stride, expand, repeats) — torchvision B0 config
+    stages = [(32, 16, 3, 1, 1, 1), (16, 24, 3, 2, 6, 2),
+              (24, 40, 5, 2, 6, 2), (40, 80, 3, 2, 6, 3),
+              (80, 112, 5, 1, 6, 3), (112, 192, 5, 2, 6, 4),
+              (192, 320, 3, 1, 6, 1)]
+    layers = [_conv_bn_act(3, 32, 3, stride=2)]
+    for cin, cout, k, s, e, n in stages:
+        blocks = [_MBConv(cin, cout, k, s, e)]
+        blocks += [_MBConv(cout, cout, k, 1, e) for _ in range(n - 1)]
+        layers.append(nn.Sequential(*blocks))
+    layers.append(_conv_bn_act(320, 1280, 1))
+    return nn.Sequential(*layers)
+
+
 class SurgWoundNet(nn.Module):
     """Mirrors training/train_surgwound.py MultiTaskWoundNet exactly."""
 
     def __init__(self, dropout: float = 0.3):
         super().__init__()
-        backbone = efficientnet_b0(weights=None)
-        self.features = backbone.features
-        self.pool = backbone.avgpool
-        feat_dim = backbone.classifier[1].in_features
+        self.features = _efficientnet_b0_features()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        feat_dim = 1280
         self.dropout = nn.Dropout(dropout)
         self.embedding = nn.Linear(feat_dim, 128)
         self.heads = nn.ModuleDict({h: nn.Linear(feat_dim, len(c)) for h, c in HEADS.items()})
@@ -175,6 +255,8 @@ class SurgWoundModel:
         self.config: Dict = {}
         self.status = "missing_checkpoint"
         self._transform = None
+        self.low_memory = low_memory_enabled()
+        apply_low_memory_torch_settings()
         self._load()
 
     def _load(self) -> None:
@@ -186,11 +268,15 @@ class SurgWoundModel:
             model = SurgWoundNet().to(self.device)
             model.load_state_dict(ckpt["state_dict"])
             model.eval()
+            for p in model.parameters():
+                p.requires_grad_(False)
             self.model = model
             self.checkpoint_meta = {k: ckpt.get(k) for k in
                                     ("epoch", "backbone", "img_size", "vocab", "trained_on")}
             if self.config_path.exists():
                 self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+            del ckpt
+            gc.collect()
             self.status = "loaded"
         except Exception as exc:  # graceful fallback, never crash backend
             self.model = None
@@ -201,19 +287,41 @@ class SurgWoundModel:
         return self.model is not None
 
     def _tensor(self, rgb: np.ndarray) -> torch.Tensor:
+        if self.low_memory:
+            return self._tensor_cv2(rgb)
         if self._transform is None:
             self._transform = clean_transform()
         return self._transform(image=rgb)["image"].unsqueeze(0).to(self.device)
+
+    def _tensor_cv2(self, rgb: np.ndarray) -> torch.Tensor:
+        """Exact cv2 replica of clean_transform() (LongestMaxSize 224
+        INTER_LINEAR, PadIfNeeded centre constant 114, ImageNet normalize)
+        so low-memory mode never imports albumentations (+43MB RSS).
+        Verified tensor-identical to the albumentations path in tests;
+        full mode keeps the original transform untouched."""
+        h, w = rgb.shape[:2]
+        scale = IMG_SIZE / max(h, w)
+        img = cv2.resize(rgb, (round(w * scale), round(h * scale)),
+                         interpolation=cv2.INTER_LINEAR)
+        ph, pw = IMG_SIZE - img.shape[0], IMG_SIZE - img.shape[1]
+        img = cv2.copyMakeBorder(img, ph // 2, ph - ph // 2, pw // 2,
+                                 pw - pw // 2, cv2.BORDER_CONSTANT,
+                                 value=(114, 114, 114))
+        arr = (img.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+        return torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(self.device)
 
     @torch.no_grad()
     def predict(self, rgb: np.ndarray, symptom_urgency: Optional[str] = None) -> Dict:
         """rgb: HxWx3 uint8. Returns differential payload (Day 4 contract)."""
         assert self.model is not None
-        views = [rgb, np.fliplr(rgb).copy(), np.flipud(rgb).copy()]
-        for angle in (10, -10):
-            m = cv2.getRotationMatrix2D((rgb.shape[1] / 2, rgb.shape[0] / 2), angle, 1.0)
-            views.append(cv2.warpAffine(rgb, m, (rgb.shape[1], rgb.shape[0]),
-                                        borderMode=cv2.BORDER_REPLICATE))
+        if self.low_memory:
+            views = [rgb]  # 1-view: TTA x5 OOMs on 512MB hosts
+        else:
+            views = [rgb, np.fliplr(rgb).copy(), np.flipud(rgb).copy()]
+            for angle in (10, -10):
+                m = cv2.getRotationMatrix2D((rgb.shape[1] / 2, rgb.shape[0] / 2), angle, 1.0)
+                views.append(cv2.warpAffine(rgb, m, (rgb.shape[1], rgb.shape[0]),
+                                            borderMode=cv2.BORDER_REPLICATE))
         temps = self.config.get("temperatures", {})
         thresholds = self.config.get("thresholds", {})
         prob_sum: Dict[str, np.ndarray] = {}
@@ -225,8 +333,12 @@ class SurgWoundModel:
                 t = float(temps.get(head, 1.0))
                 probs = F.softmax(lg[0] / t, dim=0).cpu().numpy()
                 prob_sum[head] = probs if head not in prob_sum else prob_sum[head] + probs
-        probs = {h: v / len(views) for h, v in prob_sum.items()}
-        emb = emb_sum / len(views)
+            del logits, emb
+        n_views = len(views)
+        del views
+        gc.collect()
+        probs = {h: v / n_views for h, v in prob_sum.items()}
+        emb = emb_sum / n_views
         emb = emb / (np.linalg.norm(emb) + 1e-9)
 
         heads = {h: _head_result(h, probs[h], float(thresholds.get(h, 0.5))) for h in HEADS}

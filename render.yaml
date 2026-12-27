@@ -46,3 +46,17 @@ services:
         value: /app/trained_models/surgwound_v1/final_best.pt
       - key: WOUNDAI_PUBLIC_BASE_URL
         sync: false
+      # Render free = 512MB RAM: analyze OOM-crashed (502) with SurgWound
+      # TTA x5 + legacy seg/attr/GradCAM resident. Low-memory mode keeps
+      # the SurgWound differential, 1-view TTA, single torch thread, and
+      # skips legacy assistive models/overlays.
+      - key: LOW_MEMORY
+        value: "true"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"

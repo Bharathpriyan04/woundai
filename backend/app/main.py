@@ -275,6 +275,7 @@ def health():
         "version": settings.VERSION,
         "models_loaded": eng.is_loaded or eng.surgwound.available,
         "legacy_models_loaded": eng.is_loaded,
+        "low_memory": eng.low_memory,
         "surgwound_status": eng.surgwound.status,
         "model_version": "surgwound-v1" if eng.surgwound.available else eng.model_version,
         "is_synthetic_checkpoint": False if eng.surgwound.available else eng.is_synthetic_checkpoint,
@@ -300,6 +301,7 @@ def get_models_info():
     return {
         "models_loaded": eng.is_loaded or eng.surgwound.available,
         "legacy_models_loaded": eng.is_loaded,
+        "low_memory": eng.low_memory,
         "surgwound_status": eng.surgwound.status,
         "model_version": "surgwound-v1" if eng.surgwound.available else eng.model_version,
         "trained_on": "SurgWound (480+69 images, CC-BY-SA 4.0)" if eng.surgwound.available else "local synthetic verification benchmark",

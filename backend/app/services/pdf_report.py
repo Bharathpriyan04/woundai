@@ -40,9 +40,8 @@ from pathlib import Path
 from typing import List, Optional
 from xml.sax.saxutils import escape as _xml_escape
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+# matplotlib imported lazily in _make_area_chart_png: importing it at
+# module load costs tens of MB RSS on a 512MB host even for analyze calls.
 from reportlab.graphics.barcode.qr import QrCodeWidget
 from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
@@ -211,6 +210,9 @@ def _qr_flowable(record, report_uid: str):
 
 
 def _make_area_chart_png(history_records: list) -> io.BytesIO:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
     dates = [r.photo_date for r in history_records]
     areas = [float(r.wound_area_percentage or 0.0) for r in history_records]
     fig, ax = plt.subplots(figsize=(6.4, 2.5))

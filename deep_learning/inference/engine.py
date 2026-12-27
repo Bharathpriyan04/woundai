@@ -13,6 +13,7 @@ Integrates:
 
 from __future__ import annotations
 
+import gc
 import json
 import uuid
 from pathlib import Path
@@ -23,13 +24,23 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from deep_learning.explainability.gradcam import GradCAM, render_gradcam_overlay
-from deep_learning.models.attribute_net import DEFAULT_TASK_CLASSES, MultiTaskWoundNet
-from deep_learning.models.siamese_compare import SiameseWoundComparator
-from deep_learning.models.unet_seg import WoundAttentionUNet
-from deep_learning.inference.surgwound import DISCLAIMER, SurgWoundModel, retake_issues
+from deep_learning.inference.surgwound import (
+    DISCLAIMER, SurgWoundModel, apply_low_memory_torch_settings,
+    low_memory_enabled, retake_issues)
 from deep_learning.preprocessing.image_quality import assess_image_quality, load_and_sanitize_image
-from deep_learning.training.train_all import preprocess_rgb_to_tensor
+
+# NOTE: legacy model/GradCAM modules are imported lazily in _load_models /
+# analyze_image, and train_all is never imported here: it pulls matplotlib
+# + sklearn (~100MB RSS) into the server, which OOMs a 512MB host.
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+
+def preprocess_rgb_to_tensor(rgb: np.ndarray, size: int = 128) -> torch.Tensor:
+    """Identical to training/train_all.preprocess_rgb_to_tensor."""
+    img = cv2.resize(rgb, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    img = (img - _IMAGENET_MEAN) / _IMAGENET_STD
+    return torch.from_numpy(img.transpose(2, 0, 1)).float()
 
 UNKNOWN_IMAGE_MESSAGE = (
     "Unable to confidently analyse this image. The uploaded image may be outside "
@@ -46,14 +57,16 @@ class WoundInferenceEngine:
         self.model_version = "wound-ai-v1.0.0-verification"
         self.is_loaded = False
         self.is_synthetic_checkpoint = True
-        self.task_classes = DEFAULT_TASK_CLASSES
+        self.low_memory = low_memory_enabled()
+        apply_low_memory_torch_settings()
+        self.task_classes: Dict = {}
         self.ood_profile: Optional[Dict] = None
         self.eval_report: Optional[Dict] = None
 
         self.surgwound = SurgWoundModel(self.models_dir, device=self.device)
-        self.seg_model: Optional[WoundAttentionUNet] = None
-        self.attr_model: Optional[MultiTaskWoundNet] = None
-        self.siamese_model: Optional[SiameseWoundComparator] = None
+        self.seg_model = None
+        self.attr_model = None
+        self.siamese_model = None
 
         self._load_models()
 
@@ -72,6 +85,19 @@ class WoundInferenceEngine:
         if ood_path.exists():
             self.ood_profile = json.loads(ood_path.read_text(encoding="utf-8"))
 
+        if self.low_memory:
+            # 512MB host: legacy synthetic seg/attr/siamese stay unloaded;
+            # SurgWound differential is the primary result. is_loaded stays
+            # False so health honestly reports legacy_models_loaded=false.
+            self.is_loaded = False
+            gc.collect()
+            return
+
+        from deep_learning.models.attribute_net import DEFAULT_TASK_CLASSES, MultiTaskWoundNet
+        from deep_learning.models.siamese_compare import SiameseWoundComparator
+        from deep_learning.models.unet_seg import WoundAttentionUNet
+
+        self.task_classes = DEFAULT_TASK_CLASSES
         if seg_path.exists():
             ckpt = torch.load(seg_path, map_location=self.device, weights_only=True)
             base_ch = int(ckpt.get("base_channels", 16))
@@ -173,6 +199,13 @@ class WoundInferenceEngine:
 
         clean_pil, clean_png = load_and_sanitize_image(image_bytes)
         rgb = np.asarray(clean_pil, dtype=np.uint8)
+        if self.low_memory and max(rgb.shape[:2]) > 1024:
+            scale = 1024 / max(rgb.shape[:2])
+            rgb = cv2.resize(rgb, (round(rgb.shape[1] * scale), round(rgb.shape[0] * scale)),
+                             interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            if ok:
+                clean_png = buf.tobytes()
         orig_h, orig_w = rgb.shape[:2]
 
         # Save sanitized original (EXIF stripped)
@@ -198,8 +231,11 @@ class WoundInferenceEngine:
         # SurgWound model first (quality gate already passed); legacy synthetic
         # segmentation/attributes remain as assistive overlay only.
         surg = self.surgwound.predict(rgb, symptom_urgency=symptom_urgency) if self.surgwound.available else None
+        gc.collect()
 
-        inp = preprocess_rgb_to_tensor(rgb, size=self.img_size).unsqueeze(0).to(self.device)
+        inp = None
+        if not self.low_memory:
+            inp = preprocess_rgb_to_tensor(rgb, size=self.img_size).unsqueeze(0).to(self.device)
         if self.seg_model is not None and self.attr_model is not None:
             with torch.no_grad():
                 seg_logits = self.seg_model(inp)
@@ -215,6 +251,57 @@ class WoundInferenceEngine:
             cos_sim, entropy, max_prob, ood_reasons = 0.0, 0.0, 1.0, []
         # SurgWound embedding space differs from synthetic: its gate decides.
         is_ood = surg["is_ood"] if surg else legacy_ood
+
+        if self.low_memory:
+            # Skip mask/overlay/GradCAM rendering entirely (full-res float
+            # arrays + legacy models are the OOM path). Frontend tolerates
+            # null segmentation / artifact URLs.
+            attributes = {}
+            if surg:
+                attributes = {h: {"predicted": v["label"], "confidence": v["confidence"],
+                                  "distribution": v["distribution"], "status": v["status"],
+                                  "abstained": v["abstained"], "top3": v["top3"]}
+                              for h, v in surg["heads"].items()}
+            low_confidence = (surg["infection_risk"]["abstained"] or surg["urgency"]["abstained"]) if surg else True
+            if is_ood:
+                status, message = "ood_rejected", UNKNOWN_IMAGE_MESSAGE
+            elif low_confidence:
+                status = "uncertain"
+                message = ("The image passed basic checks, but model confidence is limited. "
+                           "Interpret these visual measurements cautiously and consult a healthcare professional.")
+            else:
+                status = "analyzed"
+                message = ("Automated visual analysis complete. Results are model-generated measurements "
+                           "for monitoring support only and do not constitute a medical diagnosis.")
+            del rgb, clean_pil
+            gc.collect()
+            return {
+                "status": status,
+                "model_version": surg["model_version"] if surg else self.model_version,
+                "trained_on": surg["trained_on"] if surg else "local synthetic verification benchmark",
+                "model_status": self.surgwound.status,
+                "is_synthetic_checkpoint": False if surg else self.is_synthetic_checkpoint,
+                "is_ood": is_ood,
+                "ood_details": surg["ood_details"] if surg else {},
+                "legacy_ood_details": {"is_ood": False, "reasons": [],
+                                       "note": "Legacy synthetic models disabled in low-memory mode."},
+                "message": message,
+                "quality": quality_dict,
+                "retake_issues": issues,
+                "infection_risk": surg["infection_risk"] if surg else None,
+                "urgency": surg["urgency"] if surg else None,
+                "healing_status": surg["healing_status"] if surg else None,
+                "signs": surg["signs"] if surg else None,
+                "differential": surg["differential"] if surg else None,
+                "plain_language_summary": surg["plain_language_summary"] if surg else None,
+                "disclaimer": DISCLAIMER,
+                "segmentation": None,
+                "attributes": None if is_ood else attributes,
+                "uncertainty_warnings": ["Weak heads (exudate/edema/closure/location) are low-reliability assistive signs.",
+                                         "Low-memory deployment: segmentation/Grad-CAM assistive overlays disabled."],
+                "artifacts": {"original": orig_file, "mask": None, "overlay": None, "gradcam": None},
+                "low_memory": True,
+            }
 
         # Upsample segmentation probability map to original image resolution
         prob_full = cv2.resize(seg_prob_small, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
@@ -246,6 +333,7 @@ class WoundInferenceEngine:
         # Render Grad-CAM interpretability heatmap
         cam_file = f"{prefix}_gradcam.png"
         if self.attr_model is not None:
+            from deep_learning.explainability.gradcam import GradCAM, render_gradcam_overlay
             cam_gen = GradCAM(self.attr_model, self.attr_model.target_layer)
             try:
                 heatmap = cam_gen.generate(inp, task_name="appearance")
