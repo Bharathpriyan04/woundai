@@ -71,6 +71,7 @@ from app.services.pdf_report import (
     generate_clinical_pdf,
     generate_patient_summary_pdf,
 )
+from app.services.care_guidance import remedies_info, remedies_status, select_remedies
 from app.services.seed import log_audit, seed_demo_data
 from deep_learning.inference.engine import WoundInferenceEngine
 from deep_learning.inference.surgwound import retake_issues
@@ -83,6 +84,37 @@ ALLOWED_REVIEW_STATUSES = {
     "further_assessment_required",
     "closed_by_clinician",
 }
+
+# Single source for clinical payload keys persisted in
+# ood_details_json["_surgwound"], serialized on records, and merged into
+# the analyze response (zero-migration JSON snapshot).
+CLINICAL_KEYS = ("infection_risk", "urgency", "healing_status", "signs",
+                 "differential", "plain_language_summary", "retake_issues",
+                 "trained_on", "model_status", "disclaimer", "wound_type",
+                 "remedies", "surgical_heads_applicable",
+                 "suppression_reason", "heads", "wound_type_status")
+
+
+def _attach_remedies(result: Dict) -> Dict:
+    """Snapshot safety-gated remedies into the analyze result.
+
+    Bucket = displayed urgency (symptom-raised urgency drives it);
+    abstained/uncertain urgency -> unknown. OOD / wound-type abstention /
+    unknown type -> uncertain seek-care entry; red -> type's gated red
+    entry. Content is static/versioned, never model-generated.
+    """
+    wt = result.get("wound_type") or {}
+    urg = result.get("urgency") or {}
+    displayed = (urg.get("displayed_urgency") or "").lower()
+    bucket = displayed if displayed in ("green", "yellow", "red") else "unknown"
+    result["remedies"] = select_remedies(
+        wound_type=wt.get("label") if not wt.get("abstained") else None,
+        urgency=bucket,
+        is_ood=bool(result.get("is_ood")),
+        abstained=bool(wt.get("abstained")) or not wt,
+    )
+    return result
+
 
 inference_engine: Optional[WoundInferenceEngine] = None
 
@@ -238,9 +270,8 @@ def serialize_record(r: MonitoringRecord) -> Dict:
         "clinician_notes": r.clinician_notes,
         "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
         "flagged_for_attention": r.flagged_for_attention,
-        **{k: ((r.ood_details_json or {}).get("_surgwound") or {}).get(k) for k in
-           ("infection_risk", "urgency", "healing_status", "signs", "differential",
-            "plain_language_summary", "retake_issues", "trained_on", "model_status", "disclaimer")},
+        **{k: ((r.ood_details_json or {}).get("_surgwound") or {}).get(k)
+           for k in CLINICAL_KEYS},
         "questionnaire": serialize_questionnaire(r.questionnaire),
         "created_at": r.created_at.isoformat() if r.created_at else None,
     }
@@ -277,7 +308,13 @@ def health():
         "legacy_models_loaded": eng.is_loaded,
         "low_memory": eng.low_memory,
         "surgwound_status": eng.surgwound.status,
-        "model_version": "surgwound-v1" if eng.surgwound.available else eng.model_version,
+        "wound_type_status": eng.surgwound.wound_type_status,
+        "remedies_status": remedies_status(),
+        "remedies": remedies_info(),
+        "model_version": ("surgwound-v1+wound_type_probe_v1"
+                          if eng.surgwound.available and eng.surgwound.probe
+                          else "surgwound-v1" if eng.surgwound.available
+                          else eng.model_version),
         "is_synthetic_checkpoint": False if eng.surgwound.available else eng.is_synthetic_checkpoint,
         "device": str(eng.device),
         "demo_mode": settings.DEMO_MODE,
@@ -303,8 +340,17 @@ def get_models_info():
         "legacy_models_loaded": eng.is_loaded,
         "low_memory": eng.low_memory,
         "surgwound_status": eng.surgwound.status,
-        "model_version": "surgwound-v1" if eng.surgwound.available else eng.model_version,
-        "trained_on": "SurgWound (480+69 images, CC-BY-SA 4.0)" if eng.surgwound.available else "local synthetic verification benchmark",
+        "wound_type_status": eng.surgwound.wound_type_status,
+        "remedies_status": remedies_status(),
+        "remedies": remedies_info(),
+        "model_version": ("surgwound-v1+wound_type_probe_v1"
+                          if eng.surgwound.available and eng.surgwound.probe
+                          else "surgwound-v1" if eng.surgwound.available
+                          else eng.model_version),
+        "trained_on": ("SurgWound (480+69 images, CC-BY-SA 4.0) + wound-type probe on 5,070-image multi-source manifest (AZH/FUSeg/Medetec/SCIN/PIID/SurgWound); in-distribution test macro-F1 0.800, source-held-out much weaker"
+                       if eng.surgwound.available and eng.surgwound.probe
+                       else "SurgWound (480+69 images, CC-BY-SA 4.0)" if eng.surgwound.available
+                       else "local synthetic verification benchmark"),
         "is_synthetic_checkpoint": False if eng.surgwound.available else eng.is_synthetic_checkpoint,
         "device": str(eng.device),
         "evaluation_report": eng.eval_report,
@@ -539,6 +585,8 @@ async def analyze_and_create_record(
     uid = f"REC-{uuid.uuid4().hex[:10].upper()}"
     result = eng.analyze_image(data, OUTPUTS_DIR, record_prefix=uid,
                                symptom_urgency=symptom_urgency.strip().lower() or None)
+    result.setdefault("retake_issues", result.get("retake_issues") or [])
+    _attach_remedies(result)
 
     pdate = photo_date.strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     seg = result.get("segmentation") or {}
@@ -565,10 +613,7 @@ async def analyze_and_create_record(
         segmentation_confidence=seg.get("segmentation_confidence"),
         attributes_json=result.get("attributes"),
         ood_details_json={**(result.get("ood_details") or {}),
-                          "_surgwound": {k: result.get(k) for k in
-                                         ("infection_risk", "urgency", "healing_status", "signs",
-                                          "differential", "plain_language_summary", "retake_issues",
-                                          "trained_on", "model_status", "disclaimer")}},
+                          "_surgwound": {k: result.get(k) for k in CLINICAL_KEYS}},
         uncertainty_warnings_json=result.get("uncertainty_warnings"),
         review_status="pending_review",
         flagged_for_attention=result["status"] in ("ood_rejected", "uncertain"),
@@ -579,9 +624,7 @@ async def analyze_and_create_record(
     db.refresh(record)
     log_audit(db, current_user.id, "analyze_upload", "monitoring_record", record.record_uid, result["status"])
     payload = serialize_record(record)
-    payload.update({k: result.get(k) for k in
-                    ("infection_risk", "urgency", "healing_status", "signs", "differential",
-                     "plain_language_summary", "retake_issues", "trained_on", "model_status", "disclaimer")})
+    payload.update({k: result.get(k) for k in CLINICAL_KEYS})
     return payload
 
 

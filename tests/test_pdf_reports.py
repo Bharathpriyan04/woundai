@@ -17,6 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app.services.pdf_report import (  # noqa: E402
+    _simple_condition_key,
     generate_clinical_pdf,
     generate_patient_summary_pdf,
 )
@@ -159,3 +160,33 @@ def test_patient_summary_legacy_record(tmp_path):
     text, pages = pdf_text_and_pages(out)
     assert pages == 1
     assert "older model" in text
+
+
+def test_simple_condition_key_unknown_is_other_not_normal():
+    # Known surgical differential conditions keep their keys.
+    assert _simple_condition_key(
+        "Signs consistent with surgical site infection") == "infection"
+    assert _simple_condition_key(
+        "Normal inflammatory healing response") == "normal"
+    assert _simple_condition_key(
+        "Delayed healing / dehiscence risk") == "delayed"
+    # Unknown / future wound-type conditions must never read as normal.
+    for unknown in ("Diabetic foot ulcer", "Venous leg ulcer", "Burn",
+                    "Not a wound / skin condition", "", None):
+        assert _simple_condition_key(unknown) == "other"
+
+
+def test_patient_summary_unknown_condition_not_normal(tmp_path):
+    import copy
+    rec = make_record()
+    rec.ood_details_json = {"_surgwound": copy.deepcopy(SURGWOUND)}
+    rec.ood_details_json["_surgwound"]["differential"] = [
+        {"condition": "Diabetic foot ulcer", "confidence": 0.61,
+         "supporting": []},
+    ]
+    out = tmp_path / "patient_unknown.pdf"
+    generate_patient_summary_pdf(out, "RPT-UNK", rec, language="en")
+    text, pages = pdf_text_and_pages(out)
+    assert pages == 1
+    assert "Other / uncertain" in text
+    assert "Healing looks normal" not in text

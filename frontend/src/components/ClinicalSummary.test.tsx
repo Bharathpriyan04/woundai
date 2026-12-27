@@ -50,6 +50,55 @@ describe('ClinicalSummary', () => {
     expect(html).toContain('Could not assess reliably');
     expect(html).not.toContain('Signs consistent with');
   });
+  it('non-surgical type suppresses surgical cards, shows remedies', () => {
+    const html = render(<ClinicalSummary record={{
+      wound_type: { label: 'diabetic_foot_ulcer', predicted_label: 'diabetic_foot_ulcer', confidence: 0.97, calibrated: true, abstained: false, status: 'confident', source: 'probe',
+        top3: [{ label: 'diabetic_foot_ulcer', confidence: 0.97 }, { label: 'venous_leg_ulcer', confidence: 0.02 }] },
+      surgical_heads_applicable: false, suppression_reason: 'non_surgical_type:diabetic_foot_ulcer',
+      infection_risk: null, healing_status: null, signs: null, differential: [],
+      urgency: { label: 'uncertain', confidence: 0.5, abstained: true, displayed_urgency: 'uncertain', source: 'model' },
+      remedies: { version: '2026-12-27.1', content_status: 'draft_for_clinician_review', review_flag: true,
+        condition_key: 'diabetic_foot_ulcer', urgency_bucket: 'unknown', gated_reason: null,
+        entry: { gated_seek_care_only: false, food_habits: ['Protein at each meal'], lifestyle: ['Never walk barefoot'],
+          dos: ['Check both feet daily'], donts: ['Do not walk barefoot'],
+          red_flags_same_day: ['New sore'], red_flags_emergency: ['Spreading redness'],
+          see_doctor: 'See your foot-care team.', disclaimer: 'Educational only.' } },
+    }} />);
+    expect(html).toContain('Diabetic foot ulcer');
+    expect(html).toContain('97%');
+    expect(html).toContain('do not apply to this wound type');
+    expect(html).not.toContain('Infection Risk');
+    expect(html).toContain('Protein at each meal');
+    expect(html).toContain('Never walk barefoot');
+    expect(html).toContain('Draft content pending clinician review');
+  });
+  it('abstained wound type + gated remedies seek-care only', () => {
+    const html = render(<ClinicalSummary record={{
+      wound_type: { label: 'uncertain', predicted_label: 'pressure_injury', confidence: 0.53, abstained: true, status: 'uncertain', source: 'probe',
+        top3: [{ label: 'pressure_injury', confidence: 0.53 }] },
+      surgical_heads_applicable: false,
+      urgency: { label: 'uncertain', confidence: 0.5, abstained: true, displayed_urgency: 'uncertain', source: 'model' },
+      remedies: { content_status: 'draft_for_clinician_review', review_flag: true, condition_key: 'uncertain',
+        gated_reason: 'abstained',
+        entry: { gated_seek_care_only: true, food_habits: [], lifestyle: [], dos: ['Seek care'],
+          red_flags_same_day: ['Fever'], see_doctor: 'Contact your clinician promptly.', disclaimer: 'Educational only.' } },
+    }} />);
+    expect(html).toContain('could not be classified reliably');
+    expect(html).toContain('Seek-care guidance only');
+    expect(html).toContain('Contact your clinician promptly');
+  });
+  it('normal_no_wound labelled low reliability', () => {
+    const html = render(<ClinicalSummary record={{
+      wound_type: { label: 'normal_no_wound', predicted_label: 'normal_no_wound', confidence: 0.72,
+        abstained: false, status: 'low_reliability', low_reliability: true, source: 'probe',
+        top3: [{ label: 'normal_no_wound', confidence: 0.72 }] },
+      surgical_heads_applicable: false,
+      urgency: { label: 'uncertain', confidence: 0.5, abstained: true, displayed_urgency: 'uncertain', source: 'model' },
+    }} />);
+    expect(html).toContain('Normal / no wound seen');
+    expect(html).toContain('Low reliability');
+    expect(html).toContain('can be wrong');
+  });
   it('retake issues localised by code', () => {
     const html = render(<RetakeIssues issues={[{ code: 'too_dark', message: 'x', severity: 'blocking' }, { code: 'blurry', message: 'y', severity: 'warning' }]} />);
     expect(html).toContain('Too dark');

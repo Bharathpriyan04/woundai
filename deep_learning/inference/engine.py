@@ -49,6 +49,47 @@ UNKNOWN_IMAGE_MESSAGE = (
 )
 
 
+def _surg_clinical(surg: Optional[Dict]) -> Dict:
+    """Clinical payload keys carried from SurgWound predict() to the API
+    response / persistence (single source so branches cannot drift)."""
+    keys = ("infection_risk", "urgency", "healing_status", "signs",
+            "differential", "plain_language_summary", "wound_type",
+            "surgical_heads_applicable", "suppression_reason", "heads",
+            "wound_type_status")
+    return {k: (surg.get(k) if surg else None) for k in keys}
+
+
+def _low_confidence(surg: Optional[Dict], fallback: bool) -> bool:
+    """Status uncertainty: wound-type abstention decides for typed
+    non-surgical records; surgical heads decide for surgical records."""
+    if not surg:
+        return fallback
+    wt = surg.get("wound_type")
+    if wt is not None and not surg.get("surgical_heads_applicable", True):
+        return bool(wt.get("abstained"))
+    inf, urg = surg.get("infection_risk"), surg.get("urgency")
+    return bool((inf and inf.get("abstained")) or (urg and urg.get("abstained")))
+
+
+def _attributes(surg: Dict) -> Dict:
+    """Attribute table: wound_type always; surgical heads only when
+    applicable (raw audit values remain in surg['heads'])."""
+    attrs = {}
+    wt = surg.get("wound_type")
+    if wt:
+        attrs["wound_type"] = {"predicted": wt["label"],
+                               "confidence": wt["confidence"],
+                               "distribution": wt["distribution"],
+                               "status": wt["status"],
+                               "abstained": wt["abstained"], "top3": wt["top3"]}
+    if surg.get("surgical_heads_applicable", True):
+        for h, v in surg["heads"].items():
+            attrs[h] = {"predicted": v["label"], "confidence": v["confidence"],
+                        "distribution": v["distribution"], "status": v["status"],
+                        "abstained": v["abstained"], "top3": v["top3"]}
+    return attrs
+
+
 class WoundInferenceEngine:
     def __init__(self, models_dir: str | Path, img_size: int = 128) -> None:
         self.models_dir = Path(models_dir)
@@ -188,6 +229,8 @@ class WoundInferenceEngine:
                 "model_status": self.surgwound.status,
                 "is_synthetic_checkpoint": not self.surgwound.available and self.is_synthetic_checkpoint,
                 "is_ood": False,
+                "wound_type": None, "surgical_heads_applicable": False,
+                "suppression_reason": "quality_rejected",
                 "message": "Image quality is insufficient for reliable analysis. Please submit a clearer photograph.",
                 "quality": quality_dict,
                 "retake_issues": issues,
@@ -218,6 +261,8 @@ class WoundInferenceEngine:
                 "model_version": self.model_version,
                 "is_synthetic_checkpoint": self.is_synthetic_checkpoint,
                 "is_ood": True,
+                "wound_type": None, "surgical_heads_applicable": False,
+                "suppression_reason": "model_unavailable",
                 "message": "Trained model checkpoints are not currently loaded. Run the training pipeline first.",
                 "quality": quality_dict,
                 "retake_issues": issues,
@@ -256,13 +301,8 @@ class WoundInferenceEngine:
             # Skip mask/overlay/GradCAM rendering entirely (full-res float
             # arrays + legacy models are the OOM path). Frontend tolerates
             # null segmentation / artifact URLs.
-            attributes = {}
-            if surg:
-                attributes = {h: {"predicted": v["label"], "confidence": v["confidence"],
-                                  "distribution": v["distribution"], "status": v["status"],
-                                  "abstained": v["abstained"], "top3": v["top3"]}
-                              for h, v in surg["heads"].items()}
-            low_confidence = (surg["infection_risk"]["abstained"] or surg["urgency"]["abstained"]) if surg else True
+            attributes = _attributes(surg) if surg else {}
+            low_confidence = _low_confidence(surg, True)
             if is_ood:
                 status, message = "ood_rejected", UNKNOWN_IMAGE_MESSAGE
             elif low_confidence:
@@ -288,16 +328,12 @@ class WoundInferenceEngine:
                 "message": message,
                 "quality": quality_dict,
                 "retake_issues": issues,
-                "infection_risk": surg["infection_risk"] if surg else None,
-                "urgency": surg["urgency"] if surg else None,
-                "healing_status": surg["healing_status"] if surg else None,
-                "signs": surg["signs"] if surg else None,
-                "differential": surg["differential"] if surg else None,
-                "plain_language_summary": surg["plain_language_summary"] if surg else None,
+                **_surg_clinical(surg),
                 "disclaimer": DISCLAIMER,
                 "segmentation": None,
                 "attributes": None if is_ood else attributes,
                 "uncertainty_warnings": ["Weak heads (exudate/edema/closure/location) are low-reliability assistive signs.",
+                                         "Wound-type probe: in-distribution test macro-F1 0.800, source-held-out much weaker; normal_no_wound low-reliability. Abstains below 0.60.",
                                          "Low-memory deployment: segmentation/Grad-CAM assistive overlays disabled."],
                 "artifacts": {"original": orig_file, "mask": None, "overlay": None, "gradcam": None},
                 "low_memory": True,
@@ -356,12 +392,9 @@ class WoundInferenceEngine:
             }
 
         if surg:
-            attributes = {h: {"predicted": v["label"], "confidence": v["confidence"],
-                              "distribution": v["distribution"], "status": v["status"],
-                              "abstained": v["abstained"], "top3": v["top3"]}
-                          for h, v in surg["heads"].items()}
+            attributes = _attributes(surg)
         # Check uncertainty flag even if not strictly OOD
-        low_confidence = (surg["infection_risk"]["abstained"] or surg["urgency"]["abstained"]) if surg else (max_prob < 0.62 or seg_conf < 0.60)
+        low_confidence = _low_confidence(surg, max_prob < 0.62 or seg_conf < 0.60)
         if is_ood:
             status = "ood_rejected"
             message = UNKNOWN_IMAGE_MESSAGE
@@ -396,12 +429,7 @@ class WoundInferenceEngine:
             "message": message,
             "quality": quality_dict,
             "retake_issues": issues,
-            "infection_risk": surg["infection_risk"] if surg else None,
-            "urgency": surg["urgency"] if surg else None,
-            "healing_status": surg["healing_status"] if surg else None,
-            "signs": surg["signs"] if surg else None,
-            "differential": surg["differential"] if surg else None,
-            "plain_language_summary": surg["plain_language_summary"] if surg else None,
+            **_surg_clinical(surg),
             "disclaimer": DISCLAIMER,
             "segmentation": None
             if is_ood

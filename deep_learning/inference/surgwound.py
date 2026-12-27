@@ -38,6 +38,15 @@ HEADS: Dict[str, List[str]] = {
     "urgency": ["green", "yellow", "red"],
 }
 WEAK_HEADS = {"exudate", "edema", "closure", "location"}
+WOUND_TYPE_CLASSES = ["surgical", "diabetic_foot_ulcer", "pressure_injury",
+                      "venous_leg_ulcer", "normal_no_wound", "related_skin_condition"]
+WOUND_TYPE_LABELS = {
+    "surgical": "Surgical wound", "diabetic_foot_ulcer": "Diabetic foot ulcer",
+    "pressure_injury": "Pressure injury", "venous_leg_ulcer": "Venous leg ulcer",
+    "normal_no_wound": "Normal / no wound seen",
+    "related_skin_condition": "Related skin condition (not a wound)",
+    "uncertain": "Uncertain wound type",
+}
 DISCLAIMER = ("Educational decision-support prototype, not a diagnosis. "
               "Seek clinician review for concerning signs.")
 URGENCY_ORDER = {"green": 0, "yellow": 1, "red": 2}
@@ -139,11 +148,18 @@ class SurgWoundNet(nn.Module):
         self.heads = nn.ModuleDict({h: nn.Linear(feat_dim, len(c)) for h, c in HEADS.items()})
 
     def forward(self, x):
+        logits, emb, _f = self.forward_with_features(x)
+        return logits, emb
+
+    def forward_with_features(self, x):
+        """Same forward, also exposing the 1280-d pooled features the
+        wound-type linear probe reads (no extra pass, no state_dict change).
+        Dropout is identity in eval, so features match probe training."""
         f = self.pool(self.features(x)).flatten(1)
         f = self.dropout(f)
         logits = {h: head(f) for h, head in self.heads.items()}
         emb = F.normalize(self.embedding(f), dim=1)
-        return logits, emb
+        return logits, emb, f
 
 
 def clean_transform():
@@ -192,13 +208,16 @@ def retake_issues(quality: Dict) -> List[Dict]:
     return issues
 
 
-def _head_result(head: str, probs: np.ndarray, threshold: float) -> Dict:
-    classes = HEADS[head]
+def _head_result(head: str, probs: np.ndarray, threshold: float,
+                 classes: Optional[List[str]] = None,
+                 weak: Optional[bool] = None) -> Dict:
+    classes = classes or HEADS[head]
+    is_weak = (head in WEAK_HEADS) if weak is None else weak
     order = np.argsort(-probs)
     top = int(order[0])
     label, conf = classes[top], float(probs[top])
     abstained = conf < threshold or label == "uncertain"
-    if head in WEAK_HEADS:
+    if is_weak:
         status = "uncertain" if abstained else "low_reliability"
     else:
         status = "uncertain" if abstained else "confident"
@@ -209,7 +228,7 @@ def _head_result(head: str, probs: np.ndarray, threshold: float) -> Dict:
         "calibrated": True,
         "abstained": bool(abstained),
         "status": status,
-        "reliability": "low" if head in WEAK_HEADS else "decision_support",
+        "reliability": "low" if is_weak else "decision_support",
         "top3": [{"label": classes[int(i)], "confidence": round(float(probs[int(i)]), 4)}
                  for i in order[:3]],
         "distribution": {c: round(float(p), 4) for c, p in zip(classes, probs)},
@@ -255,6 +274,9 @@ class SurgWoundModel:
         self.config: Dict = {}
         self.status = "missing_checkpoint"
         self._transform = None
+        self.models_dir = Path(models_dir)
+        self.probe: Optional[Dict] = None
+        self.wound_type_status = "missing_probe_config"
         self.low_memory = low_memory_enabled()
         apply_low_memory_torch_settings()
         self._load()
@@ -275,12 +297,45 @@ class SurgWoundModel:
                                     ("epoch", "backbone", "img_size", "vocab", "trained_on")}
             if self.config_path.exists():
                 self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+            self._load_probe()
             del ckpt
             gc.collect()
             self.status = "loaded"
         except Exception as exc:  # graceful fallback, never crash backend
             self.model = None
             self.status = f"load_failed:{type(exc).__name__}:{exc}"
+
+    def _load_probe(self) -> None:
+        """Wound-type linear probe (frozen-backbone features). Graceful
+        missing/invalid: feature off, legacy surgical behaviour kept."""
+        path = Path(os.environ.get(
+            "WOUNDAI_WOUND_TYPE_PROBE_PATH",
+            str(self.models_dir / "wound_type" / "wound_type_probe_config.json")))
+        if not path.exists():
+            self.wound_type_status = f"missing_probe_config:{path}"
+            return
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            weight = np.asarray(cfg["head"]["weight"], dtype=np.float64)
+            bias = np.asarray(cfg["head"]["bias"], dtype=np.float64)
+            classes = list(cfg["classes"])
+            if weight.shape != (len(classes), 1280) or bias.shape != (len(classes),):
+                raise ValueError(f"probe weight shape {weight.shape}")
+            centroids = {k: np.asarray(v, dtype=np.float64)
+                         for k, v in (cfg.get("ood", {}).get("centroids") or {}).items()}
+            self.probe = {
+                "config": cfg, "classes": classes, "weight": weight, "bias": bias,
+                "temperature": float(cfg.get("temperature", 1.0)),
+                "threshold": float(cfg.get("abstention_threshold", 0.60)),
+                "centroids": centroids,
+                "similarity_thresholds": cfg.get("ood", {}).get("similarity_thresholds") or {},
+                "low_reliability_classes": set(cfg.get("low_reliability_classes") or []),
+                "model_version": cfg.get("model_version", "wound_type_probe_v1"),
+            }
+            self.wound_type_status = f"loaded:{self.probe['model_version']}"
+        except Exception as exc:
+            self.probe = None
+            self.wound_type_status = f"probe_load_failed:{type(exc).__name__}:{exc}"
 
     @property
     def available(self) -> bool:
@@ -312,7 +367,9 @@ class SurgWoundModel:
 
     @torch.no_grad()
     def predict(self, rgb: np.ndarray, symptom_urgency: Optional[str] = None) -> Dict:
-        """rgb: HxWx3 uint8. Returns differential payload (Day 4 contract)."""
+        """rgb: HxWx3 uint8. Returns differential payload (Day 4 contract)
+        plus wound_type (probe), union OOD gate and surgical-head
+        suppression for non-surgical / abstained types."""
         assert self.model is not None
         if self.low_memory:
             views = [rgb]  # 1-view: TTA x5 OOMs on 512MB hosts
@@ -325,15 +382,23 @@ class SurgWoundModel:
         temps = self.config.get("temperatures", {})
         thresholds = self.config.get("thresholds", {})
         prob_sum: Dict[str, np.ndarray] = {}
+        type_prob_sum = None
         emb_sum = None
-        for view in views:  # 5-view TTA, calibrated per view then averaged
-            logits, emb = self.model(self._tensor(view))
+        for view in views:  # TTA, calibrated per view then averaged
+            logits, emb, feats = self.model.forward_with_features(self._tensor(view))
             emb_sum = emb[0].cpu().numpy() if emb_sum is None else emb_sum + emb[0].cpu().numpy()
             for head, lg in logits.items():
                 t = float(temps.get(head, 1.0))
                 probs = F.softmax(lg[0] / t, dim=0).cpu().numpy()
                 prob_sum[head] = probs if head not in prob_sum else prob_sum[head] + probs
-            del logits, emb
+            if self.probe is not None:
+                # Linear probe on the same pooled features: no extra pass.
+                f = feats[0].cpu().numpy().astype(np.float64)
+                lg = (self.probe["weight"] @ f + self.probe["bias"]) / self.probe["temperature"]
+                lg = lg - lg.max()
+                tp = np.exp(lg) / np.exp(lg).sum()
+                type_prob_sum = tp if type_prob_sum is None else type_prob_sum + tp
+            del logits, emb, feats
         n_views = len(views)
         del views
         gc.collect()
@@ -344,44 +409,158 @@ class SurgWoundModel:
         heads = {h: _head_result(h, probs[h], float(thresholds.get(h, 0.5))) for h in HEADS}
         prob_dicts = {h: heads[h]["distribution"] for h in HEADS}
 
-        # OOD embedding gate (SurgWound space; synthetic centroid incompatible)
+        # ---- Wound type (probe) ----
+        wound_type = None
+        if self.probe is not None and type_prob_sum is not None:
+            type_probs = type_prob_sum / n_views
+            top_label = self.probe["classes"][int(np.argmax(type_probs))]
+            wound_type = _head_result(
+                "wound_type", type_probs, self.probe["threshold"],
+                classes=self.probe["classes"],
+                weak=top_label in self.probe["low_reliability_classes"])
+            wound_type.update({
+                "source": "probe",
+                "model_version": self.probe["model_version"],
+                "display_label": WOUND_TYPE_LABELS.get(wound_type["label"], wound_type["label"]),
+                "low_reliability": top_label in self.probe["low_reliability_classes"],
+                "note": ("In-distribution test macro-F1 0.800; source-held-out "
+                         "performance is much weaker (see README). "
+                         "normal_no_wound is low-reliability (test F1 0.533)."),
+            })
+
+        # ---- OOD gate: union of per-type centroids + type-head rescue ----
+        # Reject only on double rejection. Legacy single-centroid behaviour
+        # is kept exactly when the probe config is absent.
         ood_cfg = self.config.get("ood", {})
         centroid = ood_cfg.get("centroid")
-        cos_sim, is_ood = None, False
-        if centroid:
-            cos_sim = float(emb @ np.asarray(centroid, dtype=np.float64))
+        cos_sim = float(emb @ np.asarray(centroid, dtype=np.float64)) if centroid else None
+        per_type_cosine: Dict[str, float] = {}
+        rescued_by = None
+        if self.probe is not None and self.probe["centroids"]:
+            for cls, cen in self.probe["centroids"].items():
+                per_type_cosine[cls] = round(float(emb @ cen), 4)
+            best_cls = max(per_type_cosine, key=per_type_cosine.get)
+            centroid_pass = per_type_cosine[best_cls] >= float(
+                self.probe["similarity_thresholds"].get(best_cls, 0.30))
+            head_pass = bool(wound_type and not wound_type["abstained"]
+                             and wound_type["confidence"] >= self.probe["threshold"])
+            is_ood = not (centroid_pass or head_pass)
+            rescued_by = ("centroid" if centroid_pass
+                          else "wound_type_head" if head_pass else None)
+            gate = "union_centroid+head_rescue"
+        elif centroid:
             is_ood = cos_sim < float(ood_cfg.get("similarity_threshold", 0.30))
+            gate = "surgwound_embedding_centroid"
+        else:
+            is_ood, gate = False, "none"
 
+        # ---- Surgical-head applicability ----
+        # Infection/urgency/healing/signs/differential are surgical-site
+        # semantics. Suppress (payload-level) unless the type is confidently
+        # surgical; raw values stay under `heads` for audit.
+        if wound_type is None:
+            applicable, suppression_reason = True, None
+        elif wound_type["abstained"]:
+            applicable = False
+            suppression_reason = "wound_type_uncertain"
+        elif wound_type["label"] != "surgical":
+            applicable = False
+            suppression_reason = f"non_surgical_type:{wound_type['label']}"
+        else:
+            applicable, suppression_reason = True, None
+        for h in heads.values():
+            h["applicability"] = ("applicable" if applicable
+                                  else "surgical_only_not_applicable")
+
+        # ---- Urgency ----
         urgency = dict(heads["urgency"])
-        model_label = urgency["predicted_label"]
-        displayed, source = model_label, "model"
-        if symptom_urgency in URGENCY_ORDER and URGENCY_ORDER[symptom_urgency] > URGENCY_ORDER[model_label]:
-            displayed, source = symptom_urgency, "symptoms"
-        elif symptom_urgency in URGENCY_ORDER and symptom_urgency == model_label:
-            source = "both"
-        urgency.update({"label": "uncertain" if urgency["abstained"] and source == "model" else displayed,
-                        "displayed_urgency": displayed, "source": source,
-                        "guidance": URGENCY_GUIDANCE[displayed if not urgency["abstained"] or source != "model" else "uncertain"]})
+        if applicable:
+            model_label = urgency["predicted_label"]
+            displayed, source = model_label, "model"
+            if symptom_urgency in URGENCY_ORDER and URGENCY_ORDER[symptom_urgency] > URGENCY_ORDER[model_label]:
+                displayed, source = symptom_urgency, "symptoms"
+            elif symptom_urgency in URGENCY_ORDER and symptom_urgency == model_label:
+                source = "both"
+            urgency.update({"label": "uncertain" if urgency["abstained"] and source == "model" else displayed,
+                            "displayed_urgency": displayed, "source": source,
+                            "guidance": URGENCY_GUIDANCE[displayed if not urgency["abstained"] or source != "model" else "uncertain"]})
+        else:
+            # No surgical urgency model for this type: symptoms only,
+            # otherwise honestly uncertain (never a reassuring green).
+            if symptom_urgency in URGENCY_ORDER:
+                displayed, source = symptom_urgency, "symptoms"
+                urgency.update({"label": displayed, "displayed_urgency": displayed,
+                                "source": source, "abstained": False,
+                                "status": "uncertain",
+                                "guidance": URGENCY_GUIDANCE[displayed]})
+            else:
+                displayed = "uncertain"
+                urgency.update({
+                    "label": "uncertain", "displayed_urgency": "uncertain",
+                    "source": "model", "abstained": True, "status": "uncertain",
+                    "guidance": ("Surgical urgency model not applicable to this "
+                                 "wound type — please see your clinician for "
+                                 "assessment and follow the care guidance below.")})
+            urgency["applicability"] = "surgical_only_not_applicable"
+
+        # ---- Plain-language summary per branch ----
+        if wound_type is not None and not applicable:
+            if wound_type["abstained"]:
+                summary = ("Wound type: uncertain — the photo could not be "
+                           "classified reliably. Surgical infection/urgency "
+                           "estimates are not shown. Please contact your clinician.")
+            elif wound_type["label"] == "normal_no_wound":
+                summary = ("No wound seen in this photo (low reliability — "
+                           "this can be wrong). If you have a wound or symptoms, "
+                           "please contact your clinician.")
+            elif wound_type["label"] == "related_skin_condition":
+                summary = ("This looks like a related skin condition rather than "
+                           "a wound. Please see a doctor / dermatologist for "
+                           "assessment; surgical wound estimates are not shown.")
+            else:
+                summary = (f"Wound type: {wound_type['display_label']} "
+                           f"({wound_type['confidence']:.0%} calibrated confidence). "
+                           "Surgical infection/urgency estimates do not apply to "
+                           "this wound type and are not shown.")
+        elif wound_type is not None:
+            summary = (f"Wound type: Surgical wound "
+                       f"({wound_type['confidence']:.0%} calibrated confidence). "
+                       f"Infection risk: {heads['infection_risk']['label']} "
+                       f"({heads['infection_risk']['confidence']:.0%} calibrated confidence). "
+                       f"Urgency: {displayed} — {URGENCY_GUIDANCE.get(displayed, '')}")
+        else:
+            summary = (f"Infection risk: {heads['infection_risk']['label']} "
+                       f"({heads['infection_risk']['confidence']:.0%} calibrated confidence). "
+                       f"Urgency: {displayed} — {URGENCY_GUIDANCE[displayed]}")
 
         return {
-            "model_version": "surgwound-v1",
-            "trained_on": "SurgWound (480+69 images, CC-BY-SA 4.0)",
+            "model_version": ("surgwound-v1+wound_type_probe_v1"
+                              if wound_type is not None else "surgwound-v1"),
+            "trained_on": ("SurgWound (480+69 images, CC-BY-SA 4.0) + wound-type "
+                           "probe on 5,070-image multi-source manifest "
+                           "(AZH/FUSeg/Medetec/SCIN/PIID/SurgWound)"
+                           if wound_type is not None
+                           else "SurgWound (480+69 images, CC-BY-SA 4.0)"),
             "model_status": self.status,
+            "wound_type_status": self.wound_type_status,
             "is_synthetic_checkpoint": False,
             "is_ood": bool(is_ood),
             "ood_details": {"embedding_cosine_similarity": round(cos_sim, 4) if cos_sim is not None else None,
                             "similarity_threshold": ood_cfg.get("similarity_threshold"),
-                            "gate": "surgwound_embedding_centroid",
+                            "gate": gate,
+                            "per_type_cosine": per_type_cosine,
+                            "rescued_by": rescued_by,
                             "note": ood_cfg.get("note", "Recalibrate with real non-wound photos.")},
-            "infection_risk": heads["infection_risk"],
+            "wound_type": wound_type,
+            "surgical_heads_applicable": applicable,
+            "suppression_reason": suppression_reason,
+            "infection_risk": heads["infection_risk"] if applicable else None,
             "urgency": urgency,
-            "healing_status": heads["healing_status"],
-            "signs": {h: heads[h] for h in ("erythema", "exudate", "edema", "closure", "location")},
+            "healing_status": heads["healing_status"] if applicable else None,
+            "signs": ({h: heads[h] for h in ("erythema", "exudate", "edema", "closure", "location")}
+                      if applicable else None),
             "heads": heads,
-            "differential": compose_differential(prob_dicts),
-            "plain_language_summary": (
-                f"Infection risk: {heads['infection_risk']['label']} "
-                f"({heads['infection_risk']['confidence']:.0%} calibrated confidence). "
-                f"Urgency: {displayed} — {URGENCY_GUIDANCE[displayed]}"),
+            "differential": compose_differential(prob_dicts) if applicable else [],
+            "plain_language_summary": summary,
             "disclaimer": DISCLAIMER,
         }

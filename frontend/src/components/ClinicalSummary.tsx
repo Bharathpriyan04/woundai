@@ -1,7 +1,7 @@
 import React from 'react';
 import { AlertTriangle, Camera, HelpCircle, Info } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
-import type { ClinicalFields, HeadResult, RetakeIssue, WoundRecord } from '../services/api';
+import type { ClinicalFields, HeadResult, RemediesSnapshot, RetakeIssue, WoundRecord, WoundTypeResult } from '../services/api';
 
 /**
  * Day 6 calm clinical layer: renders the additive SurgWound fields
@@ -129,6 +129,119 @@ const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   return null;
 };
 
+/** Wound-type card (core-5 probe): first clinical card when present. */
+export const WoundTypeCard: React.FC<{ woundType: WoundTypeResult }> = ({ woundType }) => {
+  const { t } = useApp();
+  const labelKey = `woundType_${woundType.abstained ? 'uncertain' : woundType.label}`;
+  const label = t(labelKey) !== labelKey ? t(labelKey) : (woundType.display_label || pretty(woundType.label));
+  const lowRel = woundType.low_reliability || woundType.status === 'low_reliability'
+    || woundType.predicted_label === 'normal_no_wound' || woundType.label === 'normal_no_wound';
+  return (
+    <div className="rounded-xl border border-slate-900/[0.08] bg-white/60 p-4 backdrop-blur">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-700">{t('woundTypeTitle')}</h3>
+        {lowRel && !woundType.abstained && <StatusBadge status="low_reliability" />}
+        {woundType.abstained && <StatusBadge status="uncertain" />}
+      </div>
+      {woundType.abstained ? (
+        <p className="mt-1.5 flex items-start gap-2 text-sm text-slate-700">
+          <HelpCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{t('woundTypeUncertainNote')}</span>
+        </p>
+      ) : (
+        <div className="mt-1 font-display text-2xl font-bold text-slate-900">
+          {label}
+          <span className="ml-2 text-base font-semibold opacity-80">{pct(woundType.confidence)}</span>
+          <span className="ml-2 text-[11px] font-normal text-slate-500">{t('calibratedConfidence')}</span>
+        </div>
+      )}
+      {woundType.label === 'normal_no_wound' && !woundType.abstained && (
+        <p className="mt-1 text-xs font-medium text-amber-700">{t('woundTypeNormalWeak')}</p>
+      )}
+      {woundType.label === 'related_skin_condition' && !woundType.abstained && (
+        <p className="mt-1 text-xs text-slate-600">{t('woundTypeRelatedNote')}</p>
+      )}
+      <p className="mb-3 mt-1 text-[11px] text-slate-500">{t('woundTypeNote')}</p>
+      {woundType.top3 && woundType.top3.length > 0 && (
+        <div className="space-y-2.5">
+          {woundType.top3.slice(0, 3).map((d) => {
+            const k = `woundType_${d.label}`;
+            const name = t(k) !== k ? t(k) : pretty(d.label);
+            return (
+              <div key={d.label}>
+                <div className="mb-1 flex items-baseline justify-between gap-3 text-xs">
+                  <span className="text-slate-700">{name}</span>
+                  <span className="shrink-0 font-semibold text-slate-900">{pct(d.confidence)}</span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200" role="progressbar"
+                  aria-label={name} aria-valuenow={Math.round(d.confidence * 100)} aria-valuemin={0} aria-valuemax={100}>
+                  <div className="h-full rounded-full bg-gradient-to-r from-sky-400 to-violet-400" style={{ width: pct(d.confidence) }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const RemedySection: React.FC<{ title: string; items?: string[]; tone?: string }> = ({ title, items, tone }) => {
+  if (!items?.length) return null;
+  return (
+    <div>
+      <h4 className={`text-xs font-semibold uppercase tracking-wider ${tone || 'text-sky-700'}`}>{title}</h4>
+      <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-slate-700">
+        {items.map((item, i) => <li key={i}>{item}</li>)}
+      </ul>
+    </div>
+  );
+};
+
+/** Remedies card: persisted snapshot only, safety-gated by the backend. */
+export const RemediesCard: React.FC<{ remedies: RemediesSnapshot }> = ({ remedies }) => {
+  const { t, lang } = useApp();
+  const entry = remedies.entry;
+  if (!entry) return null;
+  const gated = Boolean(entry.gated_seek_care_only || remedies.gated_reason);
+  return (
+    <div className="rounded-xl border border-slate-900/[0.08] bg-white/60 p-4 backdrop-blur">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-teal-700">{t('remediesTitle')}</h3>
+      {(remedies.review_flag || remedies.content_status === 'draft_for_clinician_review') && (
+        <p className="mt-1 text-[11px] font-medium text-amber-700">{t('remediesReviewFlag')}</p>
+      )}
+      {lang !== 'en' && <p className="mt-1 text-[11px] text-slate-500">{t('remediesTranslationPending')}</p>}
+      {gated && <p className="mt-2 text-sm font-medium text-rose-800">{t('remediesSeekCareOnly')}</p>}
+      <div className="mt-3 space-y-4">
+        {!gated && <RemedySection title={t('remediesFood')} items={entry.food_habits} />}
+        {!gated && <RemedySection title={t('remediesLifestyle')} items={entry.lifestyle} />}
+        {!gated && <RemedySection title={t('remediesDo')} items={entry.dos} />}
+        {!gated && <RemedySection title={t('remediesDont')} items={entry.donts} />}
+        {entry.see_doctor && (
+          <div>
+            <h4 className="text-xs font-semibold uppercase tracking-wider text-sky-700">{t('remediesSeeDoctor')}</h4>
+            <p className="mt-1 text-sm text-slate-700">{entry.see_doctor}</p>
+          </div>
+        )}
+        {(entry.red_flags_same_day?.length || entry.red_flags_emergency?.length) ? (
+          <div className="rounded-lg border border-rose-400/40 bg-rose-50 p-3">
+            <h4 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-rose-700">
+              <AlertTriangle className="h-3.5 w-3.5" /> {t('remediesRedFlags')}
+            </h4>
+            <div className="mt-2 space-y-3">
+              <RemedySection title={t('remediesSameDay')} items={entry.red_flags_same_day} tone="text-rose-700" />
+              <RemedySection title={t('remediesEmergency')} items={entry.red_flags_emergency} tone="text-rose-700" />
+            </div>
+          </div>
+        ) : null}
+      </div>
+      <p className="mt-3 border-t border-slate-900/[0.06] pt-2 text-[11px] text-slate-500">
+        {entry.disclaimer || t('remediesDisclaimer')} {t('remediesDisclaimer')}
+      </p>
+    </div>
+  );
+};
+
 interface Props {
   record: WoundRecord & ClinicalFields;
 }
@@ -143,7 +256,9 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
   const infection = record.infection_risk;
   const urgency = record.urgency;
   const differential = record.differential;
-  const hasClinical = Boolean(infection || urgency || differential?.length);
+  const woundType = record.wound_type;
+  const surgicalApplicable = record.surgical_heads_applicable !== false;
+  const hasClinical = Boolean(infection || urgency || differential?.length || woundType || record.remedies?.entry);
 
   if (!hasClinical && !record.retake_issues?.length) return null;
 
@@ -165,16 +280,26 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
     : level === 'red' ? t('urgencyRed') : t('uncertain');
 
   return (
-    <section aria-label={t('infectionRisk')} className="mt-4 space-y-4">
+    <section aria-label={t('woundTypeTitle')} className="mt-4 space-y-4">
       {record.is_ood ? (
-        <div className="flex items-start gap-2 rounded-xl border border-amber-400/40 bg-amber-50 p-4 text-sm text-amber-900">
-          <HelpCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-          <span>{t('couldNotAssess')}</span>
-        </div>
+        <>
+          <div className="flex items-start gap-2 rounded-xl border border-amber-400/40 bg-amber-50 p-4 text-sm text-amber-900">
+            <HelpCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+            <span>{t('couldNotAssess')}</span>
+          </div>
+          {record.remedies?.entry && <RemediesCard remedies={record.remedies} />}
+        </>
       ) : (
         <>
-          {/* Infection risk + urgency, prominent */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {woundType && <WoundTypeCard woundType={woundType} />}
+          {!surgicalApplicable && (
+            <p className="rounded-xl border border-slate-900/[0.08] bg-white/60 p-3 text-xs text-slate-600">
+              {t('surgicalHeadsNotApplicable')}
+            </p>
+          )}
+          {/* Infection risk (surgical only) + urgency, prominent */}
+          <div className={`grid grid-cols-1 gap-4 ${surgicalApplicable ? 'sm:grid-cols-2' : ''}`}>
+            {surgicalApplicable && (
             <div className={`rounded-xl border p-4 ${RISK_STYLES[infectionUncertain ? 'uncertain' : infection!.label] || RISK_STYLES.uncertain}`}>
               <div className="text-xs font-semibold uppercase tracking-wider opacity-80">
                 {t('infectionRisk')}
@@ -196,6 +321,7 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
                 </>
               )}
             </div>
+            )}
 
             <div className={`rounded-xl border p-4 ${URGENCY_STYLES[urgencyUncertain ? 'uncertain' : level] || URGENCY_STYLES.uncertain}`}>
               <div className="text-xs font-semibold uppercase tracking-wider opacity-80">
@@ -233,7 +359,7 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
           )}
 
           {/* Differential top-3 */}
-          {differential && differential.length > 0 && (
+          {surgicalApplicable && differential && differential.length > 0 && (
             <div className="rounded-xl border border-slate-900/[0.08] bg-white/60 p-4">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-700">
                 {t('differentialTitle')}
@@ -278,7 +404,7 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
           )}
 
           {/* Healing status + visual signs with reliability labelling */}
-          {(record.healing_status || record.signs) && (
+          {surgicalApplicable && (record.healing_status || record.signs) && (
             <div className="rounded-xl border border-slate-900/[0.08] bg-white/60 p-4">
               <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-violet-700">
                 {t('signsTitle')}
@@ -315,6 +441,8 @@ export const ClinicalSummary: React.FC<Props> = ({ record }) => {
               </div>
             </div>
           )}
+
+          {record.remedies?.entry && <RemediesCard remedies={record.remedies} />}
         </>
       )}
 

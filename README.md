@@ -1,8 +1,11 @@
 # WoundAI — Deep Learning-Based Intelligent Surgical Wound Monitoring System
 
-Postoperative surgical-wound monitoring from patient smartphone photos:
-segmentation overlay, structured wound attributes, infection-risk and
-urgency estimation, a calibrated top-3 differential, longitudinal change
+Wound monitoring from patient smartphone photos: wound-type
+classification (surgical, diabetic foot ulcer, pressure injury, venous
+leg ulcer, normal/no wound, related skin condition), segmentation
+overlay, structured wound attributes, infection-risk and urgency
+estimation for surgical wounds, a calibrated top-3 differential,
+safety-gated food/lifestyle/daily-care guidance, longitudinal change
 comparison, and doctor-ready PDF reports.
 
 > **IMPORTANT MEDICAL DISCLAIMER:** WoundAI is an educational research
@@ -45,6 +48,28 @@ medical device.
   compression, lighting and skin-tone shifts), 5-view test-time
   augmentation, per-head temperature calibration, and abstention:
   low-confidence heads report **"uncertain"** rather than a forced label.
+- **Wound-type probe (`wound_type_probe_v1`)** — a linear probe on the
+  frozen SurgWound backbone's pooled features (no extra model/pass;
+  weights ship as JSON in `trained_models/wound_type/`), trained on a
+  5,070-image multi-source manifest (AZH, FUSeg, Medetec, SCIN, PIID,
+  SurgWound; train/val/test 3,550/760/760). Calibrated probabilities
+  (temperature 0.835), top-3 shown, **abstains below 0.60**. A union OOD
+  gate (per-type embedding centroids + confident-type rescue; rejected
+  only on double rejection) replaces the single surgical centroid.
+  Surgical infection/urgency/healing/signs/differential are
+  **suppressed** for non-surgical or uncertain types (raw values kept
+  for audit) — they are surgical-site semantics and must not reassure
+  for an ulcer.
+- **Care guidance (remedies)** — static, versioned, guideline-sourced
+  educational content (`backend/app/services/remedies.json`, 7 types ×
+  green/yellow/red/unknown), selected by (wound type, displayed
+  urgency) at analyze time and snapshotted into the record: food
+  habits, lifestyle, do's/don'ts, red flags, when to see a doctor.
+  **Safety-gated:** red urgency, OOD, or abstained/uncertain type shows
+  seek-care guidance only. Content status is
+  `draft_for_clinician_review` and is displayed with that flag plus an
+  educational disclaimer; Tamil/Hindi detail text is pending clinician
+  review (headings/labels are machine-assisted).
 - **Differential ("related possibilities")** — a transparent, rule-composed
   top-3 list (e.g. normal healing vs delayed healing vs signs consistent
   with infection) with calibrated probabilities and supporting signs.
@@ -82,6 +107,22 @@ distribution.
 | Calibration (ECE, after temperature scaling) | infection 0.135 → 0.065, urgency 0.126 → 0.081 |
 | Abstention | urgency answers ~90% of cases and never confidently misses a red (predicted-or-abstained = 100% on test); infection selective accuracy 0.926 at ~69% coverage |
 | Rough-photo robustness | performance holds through moderate blur/glare/compression/rotation and degrades at extremes; very dark photos are blocked by the quality gate |
+
+**Wound-type probe results (honest):** in-distribution test (n=760)
+macro-F1 **0.800**, accuracy 0.855 (val macro-F1 0.775). Per-class test
+F1: diabetic foot ulcer 0.920, pressure injury 0.902, venous leg ulcer
+0.825, related skin condition 0.823, surgical 0.798,
+**normal/no-wound 0.533 (low-reliability, labelled as such)**.
+Abstention at 0.60 keeps ~83% test coverage at 0.913 accepted accuracy.
+⚠️ **Source-held-out evaluation is much weaker** — retraining without a
+source and testing on it gives macro-F1 0.33 (AZH), 0.62 (FUSeg), 0.53
+(Medetec), 0.76 (PIID), 0.14 (SCIN; related/normal classes are
+source-defined), 0.25 (SurgWound head-level). The 0.80 figure partly
+reflects source/camera cues; expect substantially lower accuracy on new
+patient photos. Abstention, the union OOD gate (in-distribution pass
+~97%; true-OOD rejection not yet measured on real non-wound photos),
+and low-reliability labelling are load-bearing. Burn/trauma types are
+not covered yet.
 
 **Weak heads, labelled as such in the UI and reports:** exudate
 (macro-F1 0.159), edema (0.265), closure (0.241), and location (0.325)
@@ -205,8 +246,14 @@ candidate wound datasets with licenses/access status is maintained in
 
 - Decision-support prototype for demo/viva only — **not** for public or
   clinical use.
-- OOD gate threshold is provisional (tuned on synthetic non-wound inputs);
-  recalibration with ~50 real rough/non-wound phone photos is pending.
+- OOD gate thresholds are provisional (per-type centroid thresholds from
+  validation percentiles; true-OOD rejection unmeasured); recalibration
+  with ~50 real rough/non-wound phone photos is pending.
+- Wound-type probe is in-distribution-validated only (see source-held-out
+  caveat above); several training sources state no licence (research
+  use / cite-only) and Medetec/SCIN carry their own terms — check before
+  any commercial use. Care-guidance content and Tamil/Hindi strings are
+  draft pending clinician review.
 - External validation pending: REDSCAR (394 real patient smartphone
   photos) access is email-request only and not yet granted; it would also
   enable real-mask segmentation fine-tuning.

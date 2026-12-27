@@ -72,6 +72,40 @@ HONESTY_LINE = (
     "Model surgwound-v1, trained on SurgWound (686 real images; 480 train + 69 val, "
     "CC-BY-SA 4.0) — decision-support, not diagnosis."
 )
+HONESTY_LINE_TYPED = (
+    "Models surgwound-v1 + wound_type_probe_v1 (frozen-backbone probe; "
+    "5,070-image multi-source manifest). In-distribution test macro-F1 0.800; "
+    "source-held-out much weaker; normal low-reliability. Not a diagnosis."
+)
+WOUND_TYPE_LABELS = {
+    "surgical": "Surgical wound", "diabetic_foot_ulcer": "Diabetic foot ulcer",
+    "pressure_injury": "Pressure injury", "venous_leg_ulcer": "Venous leg ulcer",
+    "normal_no_wound": "Normal / no wound seen",
+    "related_skin_condition": "Related skin condition (not a wound)",
+    "uncertain": "Uncertain wound type",
+}
+
+
+def _honesty_line(surg: dict) -> str:
+    return HONESTY_LINE_TYPED if (surg or {}).get("wound_type") else HONESTY_LINE
+
+
+def _wound_type_line(surg: dict) -> str:
+    wt = (surg or {}).get("wound_type") or {}
+    if not wt:
+        return ""
+    if wt.get("abstained"):
+        top = (wt.get("top3") or [{}])[0]
+        return (f"Wound type: <b>uncertain (abstained)</b> — top guess "
+                f"{_esc(WOUND_TYPE_LABELS.get(top.get('label'), top.get('label', '')))} "
+                f"({_pct(top.get('confidence'))}). Surgical heads not applicable.")
+    label = WOUND_TYPE_LABELS.get(wt.get("label"), wt.get("label", ""))
+    top3 = ", ".join(
+        f"{WOUND_TYPE_LABELS.get(d.get('label'), d.get('label', ''))} {_pct(d.get('confidence'))}"
+        for d in (wt.get("top3") or [])[:3])
+    low = " [low reliability]" if wt.get("low_reliability") or wt.get("status") == "low_reliability" else ""
+    return (f"Wound type: <b>{_esc(label)}</b> ({_pct(wt.get('confidence'))} "
+            f"calibrated{low}; top-3: {_esc(top3)}) — probe, not a diagnosis.")
 
 WEAK_HEADS = {"exudate", "edema", "closure", "location"}
 
@@ -110,7 +144,8 @@ def _surgwound(record) -> dict:
     details = getattr(record, "ood_details_json", None) or {}
     payload = details.get("_surgwound") or {}
     # A payload of all-None (legacy/fallback analyze) counts as absent.
-    if not any(payload.get(k) for k in ("differential", "infection_risk", "urgency")):
+    if not any(payload.get(k) for k in ("differential", "infection_risk",
+                                        "urgency", "wound_type", "remedies")):
         return {}
     return payload
 
@@ -121,6 +156,8 @@ def _status_label(head: str, info: dict) -> str:
     abstained = bool((info or {}).get("abstained"))
     if head in WEAK_HEADS:
         return "Uncertain (low reliability)" if abstained else "Low reliability"
+    if status == "not_applicable":
+        return "Not applicable (non-surgical type)"
     if abstained or status == "uncertain":
         return "Uncertain — needs review"
     if status == "confident":
@@ -326,14 +363,21 @@ def generate_clinical_pdf(
             "both": "model + symptoms (both agree)",
             "model": "model",
         }.get(source, source)
-        inf_text = (
-            f"Infection risk: <b>{_esc(inf.get('label', 'uncertain'))}</b> "
-            f"({_pct(inf.get('confidence'))} calibrated"
-            f"{', abstained — uncertain' if inf.get('abstained') else ''})"
-        )
+        applicable = surg.get("surgical_heads_applicable", True)
+        wt_line = _wound_type_line(surg)
+        if applicable:
+            inf_text = (
+                f"Infection risk: <b>{_esc(inf.get('label', 'uncertain'))}</b> "
+                f"({_pct(inf.get('confidence'))} calibrated"
+                f"{', abstained — uncertain' if inf.get('abstained') else ''})"
+            )
+        else:
+            inf_text = ("Surgical infection/urgency heads <b>not applicable</b> "
+                        "to this wound type (suppressed; raw audit values in record)")
         banner_s = ParagraphStyle("banner_s", parent=body_s, fontSize=11, leading=15, textColor=fg)
         banner = Table([[Paragraph(
-            f"<b>URGENCY: {label}</b> — {_esc(urg.get('guidance', ''))}<br/>"
+            (f"{wt_line}<br/>" if wt_line else "")
+            + f"<b>URGENCY: {label}</b> — {_esc(urg.get('guidance', ''))}<br/>"
             f"{inf_text} &nbsp;|&nbsp; Urgency source: {_esc(source_text)}",
             banner_s)]], colWidths=[17.6 * cm])
         banner.setStyle(TableStyle([
@@ -345,9 +389,18 @@ def generate_clinical_pdf(
         story.append(Spacer(1, 0.3 * cm))
 
         # ---- Day 6: differential top-3 with calibrated % ----
-        story.append(Paragraph("Differential — Signs Consistent With (rule-composed, calibrated)", h2_s))
+        if applicable:
+            story.append(Paragraph("Differential — Signs Consistent With (rule-composed, calibrated)", h2_s))
+            diff_items = surg.get("differential") or []
+        else:
+            story.append(Paragraph("Wound-Type Possibilities (probe top-3, calibrated)", h2_s))
+            wt = surg.get("wound_type") or {}
+            diff_items = [{"condition": WOUND_TYPE_LABELS.get(d.get("label"), d.get("label", "")),
+                           "confidence": d.get("confidence"),
+                           "supporting": ["wound_type_probe_v1 (frozen-backbone linear probe)"]}
+                          for d in (wt.get("top3") or [])[:3]]
         diff_rows = [["#", "Condition", "Calibrated", "Supporting signs"]]
-        for i, d in enumerate((surg.get("differential") or [])[:3], start=1):
+        for i, d in enumerate(diff_items[:3], start=1):
             diff_rows.append([
                 str(i),
                 _esc(d.get("condition", "")),
@@ -381,7 +434,7 @@ def generate_clinical_pdf(
         ]))
         story.append(dtbl)
         story.append(Spacer(1, 0.2 * cm))
-        story.append(Paragraph(f"<b>{_esc(HONESTY_LINE)}</b>", body_s))
+        story.append(Paragraph(f"<b>{_esc(_honesty_line(surg))}</b>", body_s))
         if surg.get("plain_language_summary"):
             story.append(Paragraph(_esc(surg["plain_language_summary"]), small_s))
     else:
@@ -413,7 +466,16 @@ def generate_clinical_pdf(
         "This educational research prototype analyzes 2D photographs only and may not identify every "
         "postoperative complication, deep-tissue issue, or clinical infection. "
     )
-    if surg:
+    if surg and surg.get("wound_type"):
+        lim_text += (
+            "Wound type is a frozen-backbone linear probe (5,070-image multi-source manifest); "
+            "0.800 test macro-F1 is in-distribution and source-held-out performance is much "
+            "weaker (AZH 0.33), so new-photo accuracy will be lower. normal_no_wound is "
+            "low-reliability (F1 0.533); the probe abstains below 0.60. Surgical heads are "
+            "suppressed for non-surgical/uncertain types. Care guidance is static, draft "
+            "pending clinician review, safety-gated. External validation pending."
+        )
+    elif surg:
         lim_text += (
             "The SurgWound model was trained on a small public dataset (686 real images) with "
             "temperature-calibrated probabilities and abstention when confidence is low; weak "
@@ -495,9 +557,19 @@ def generate_clinical_pdf(
     story.append(Spacer(1, 0.3 * cm))
 
     story.append(Paragraph("Supported Visual Attribute Predictions", h2_s))
-    if record.attributes_json:
+    attrs = dict(record.attributes_json or {})
+    wt_attr = surg.get("wound_type") or {}
+    if wt_attr and "wound_type" not in attrs:
+        attrs = {"wound_type": {"predicted": wt_attr.get("label"),
+                                "confidence": wt_attr.get("confidence"),
+                                "status": wt_attr.get("status"),
+                                "abstained": wt_attr.get("abstained"),
+                                "top3": wt_attr.get("top3")}, **attrs}
+    if surg.get("surgical_heads_applicable", True) is False:
+        attrs = {k: v for k, v in attrs.items() if k == "wound_type"}
+    if attrs:
         attr_rows = [["Attribute", "Model Prediction", "Calibrated", "Status"]]
-        for k, v in record.attributes_json.items():
+        for k, v in attrs.items():
             v = v or {}
             pred = str(v.get("predicted", "uncertain")).replace("_", " ").title()
             if v.get("abstained"):
@@ -521,6 +593,11 @@ def generate_clinical_pdf(
         ]))
         story.append(at)
         story.append(Spacer(1, 0.2 * cm))
+        if surg.get("surgical_heads_applicable", True) is False:
+            story.append(Paragraph(
+                "Surgical heads (infection/urgency/healing/signs) are not applicable to this "
+                "wound type and are suppressed here; raw audit values remain in the record payload.",
+                small_s))
         story.append(Paragraph(
             "Exudate, edema, closure and location are weak heads: shown only as assistive "
             "signs and always labelled low-reliability/uncertain, never confident. "
@@ -647,6 +724,45 @@ def generate_clinical_pdf(
     for p in edu_points:
         story.append(Paragraph(f"• {p}", body_s))
 
+    remedies = surg.get("remedies") or {}
+    entry = remedies.get("entry") or {}
+    if entry:
+        story.append(Spacer(1, 0.3 * cm))
+        story.append(Paragraph(
+            "Care Guidance — Food, Lifestyle &amp; Daily Care (educational, safety-gated)", h2_s))
+        if remedies.get("review_flag") or remedies.get("content_status") == "draft_for_clinician_review":
+            story.append(Paragraph(
+                "<b>Draft content pending clinician review</b> — educational guidance only, "
+                "not a prescription; follow the treating team's advice.", small_s))
+        gated = bool(entry.get("gated_seek_care_only") or remedies.get("gated_reason"))
+        if gated:
+            story.append(Paragraph(
+                "<b>Seek-care guidance only</b> for this result (red urgency / OOD / "
+                "uncertain type): no food/lifestyle remedies are shown.", body_s))
+        remedy_s = ParagraphStyle("remedy_s", parent=body_s, fontSize=8.4, leading=11, spaceAfter=2)
+        sections = []
+        if not gated:
+            sections += [("Food habits", entry.get("food_habits")),
+                         ("Lifestyle", entry.get("lifestyle")),
+                         ("Do's", entry.get("dos")), ("Don'ts", entry.get("donts"))]
+        sections += [("Red flags — same day", entry.get("red_flags_same_day")),
+                     ("Red flags — emergency", entry.get("red_flags_emergency"))]
+        for title, items in sections:
+            if items:
+                shown = items if title.startswith("Red flags") else items[:3]
+                story.append(Paragraph(f"<b>{_esc(title)}:</b> " + " ".join(
+                    f"• {_esc(i)}" for i in shown), remedy_s))
+        if not gated:
+            story.append(Paragraph(
+                "Top guidance items shown; the full snapshot is in the app record.", small_s))
+        if entry.get("see_doctor"):
+            story.append(Paragraph(f"<b>When to see a doctor:</b> {_esc(entry['see_doctor'])}", remedy_s))
+        if entry.get("disclaimer"):
+            story.append(Paragraph(_esc(entry["disclaimer"]), small_s))
+        if entry.get("citation_ids"):
+            story.append(Paragraph(
+                "Guidance sources (citation ids): " + _esc(", ".join(entry["citation_ids"])), small_s))
+
     story.append(Spacer(1, 0.3 * cm))
     story.append(Paragraph("When to Contact a Healthcare Professional Promptly", h2_s))
     story.append(Paragraph(
@@ -724,11 +840,22 @@ PATIENT_STRINGS = {
         },
         "infection": {"low": "Infection risk: low", "medium": "Infection risk: medium",
                       "high": "Infection risk: high", "uncertain": "Infection risk: uncertain"},
+        "wound_type_heading": "Wound type (not a diagnosis)",
+        "wound_type": {
+            "surgical": "Surgical wound", "diabetic_foot_ulcer": "Diabetic foot ulcer",
+            "pressure_injury": "Pressure injury", "venous_leg_ulcer": "Venous leg ulcer",
+            "normal_no_wound": "Normal / no wound seen (low reliability — can be wrong)",
+            "related_skin_condition": "Related skin condition (not a wound) — see a doctor / dermatologist",
+            "uncertain": "Uncertain — please ask your clinician",
+        },
+        "remedies_heading": "Daily care guidance (educational only)",
+        "remedies_review": "Draft guidance pending clinician review. Follow your treating team.",
         "diff_heading": "What the photo suggests (this is not a diagnosis)",
         "simple": {
             "infection": "Possible signs of infection",
             "normal": "Healing looks normal",
             "delayed": "Healing may be slow",
+            "other": "Other / uncertain — please ask your clinician",
         },
         "redflags_heading": "Get help quickly if you notice any of these:",
         "redflags": ["Fever", "Pain getting worse", "Redness spreading",
@@ -761,11 +888,23 @@ PATIENT_STRINGS = {
         },
         "infection": {"low": "தொற்று அபாயம்: குறைவு", "medium": "தொற்று அபாயம்: நடுத்தரம்",
                       "high": "தொற்று அபாயம்: அதிகம்", "uncertain": "தொற்று அபாயம்: உறுதியில்லை"},
+        # machine-assisted, pending clinician review
+        "wound_type_heading": "காயத்தின் வகை (இது நோய் கண்டறிதல் அல்ல)",
+        "wound_type": {
+            "surgical": "அறுவை சிகிச்சை காயம்", "diabetic_foot_ulcer": "நீரிழிவு கால் புண்",
+            "pressure_injury": "அழுத்தப் புண்", "venous_leg_ulcer": "சிரை கால் புண்",
+            "normal_no_wound": "இயல்பான / காயம் தெரியவில்லை (குறைந்த நம்பகத்தன்மை)",
+            "related_skin_condition": "தொடர்புடைய தோல் நிலை (காயம் அல்ல) — மருத்துவரை அணுகவும்",
+            "uncertain": "நிச்சயமற்றது — மருத்துவரைக் கேட்கவும்",
+        },
+        "remedies_heading": "தினசரி பராமரிப்பு வழிகாட்டுதல் (கல்வி மட்டுமே)",
+        "remedies_review": "மருத்துவர் மதிப்பாய்வுக்காகக் காத்திருக்கும் வரைவு வழிகாட்டுதல்.",
         "diff_heading": "புகைப்படம் என்ன சொல்கிறது (இது நோய் கண்டறிதல் அல்ல)",
         "simple": {
             "infection": "தொற்று அறிகுறிகள் இருக்கலாம்",
             "normal": "காயம் சாதாரணமாக ஆறி வருகிறது",
             "delayed": "காயம் ஆறுவது தாமதமாகலாம்",
+            "other": "மற்றவை / உறுதியில்லை — மருத்துவரைக் கேட்கவும்",
         },
         "redflags_heading": "இவற்றில் ஏதாவது இருந்தால் உடனே உதவி பெறவும்:",
         "redflags": ["காய்ச்சல்", "வலி அதிகமாவது", "சிவப்பு பரவுவது",
@@ -798,11 +937,23 @@ PATIENT_STRINGS = {
         },
         "infection": {"low": "संक्रमण का खतरा: कम", "medium": "संक्रमण का खतरा: मध्यम",
                       "high": "संक्रमण का खतरा: अधिक", "uncertain": "संक्रमण का खतरा: अनिश्चित"},
+        # machine-assisted, pending clinician review
+        "wound_type_heading": "घाव का प्रकार (यह निदान नहीं है)",
+        "wound_type": {
+            "surgical": "सर्जिकल घाव", "diabetic_foot_ulcer": "मधुमेह संबंधी पैर का घाव",
+            "pressure_injury": "दबाव से हुआ घाव", "venous_leg_ulcer": "शिरा संबंधी पैर का घाव",
+            "normal_no_wound": "सामान्य / कोई घाव नहीं दिखा (कम विश्वसनीयता)",
+            "related_skin_condition": "संबंधित त्वचा स्थिति (घाव नहीं) — डॉक्टर से मिलें",
+            "uncertain": "अनिश्चित — कृपया डॉक्टर से पूछें",
+        },
+        "remedies_heading": "दैनिक देखभाल मार्गदर्शन (केवल शैक्षणिक)",
+        "remedies_review": "चिकित्सक समीक्षा के लिए प्रतीक्षित ड्राफ्ट मार्गदर्शन।",
         "diff_heading": "फोटो से क्या पता चलता है (यह निदान नहीं है)",
         "simple": {
             "infection": "संक्रमण के संकेत हो सकते हैं",
             "normal": "घाव सामान्य रूप से भर रहा है",
             "delayed": "घाव भरने में देर हो सकती है",
+            "other": "अन्य / अनिश्चित — कृपया डॉक्टर से पूछें",
         },
         "redflags_heading": "इनमें से कुछ भी हो तो तुरंत मदद लें:",
         "redflags": ["बुखार", "बढ़ता दर्द", "फैलती लालिमा",
@@ -889,12 +1040,22 @@ def _shaped_text_image(text: str, lang: str, font_pt: float = 11,
 
 
 def _simple_condition_key(condition: str) -> str:
+    """Map a differential condition to a plain-language patient key.
+
+    Unknown/new conditions (e.g. future wound-type or related-condition
+    entries) must fall back to "other" (uncertain), NEVER "normal":
+    silently rendering an unrecognised condition as "Healing looks
+    normal" would be false reassurance. "normal" requires an explicit
+    normal-healing match.
+    """
     c = (condition or "").lower()
     if "infection" in c:
         return "infection"
     if "delayed" in c or "dehiscence" in c:
         return "delayed"
-    return "normal"
+    if "normal" in c:
+        return "normal"
+    return "other"
 
 
 def generate_patient_summary_pdf(
@@ -1006,11 +1167,20 @@ def generate_patient_summary_pdf(
         story.append(strip)
         story.append(Spacer(1, 0.3 * cm))
 
-        inf_key = (inf.get("label") or "uncertain").lower()
-        story.append(text_flowable(
-            f"{s['infection'].get(inf_key, s['infection']['uncertain'])} "
-            f"({_pct(inf.get('confidence'))})",
-            pt=12, bold=True, style=body_s))
+        applicable = surg.get("surgical_heads_applicable", True)
+        wt = surg.get("wound_type") or {}
+        if wt:
+            wt_key = "uncertain" if wt.get("abstained") else (wt.get("label") or "uncertain")
+            wt_text = s["wound_type"].get(wt_key, s["wound_type"]["uncertain"])
+            story.append(text_flowable(
+                f"{s['wound_type_heading']}: {wt_text} ({_pct(wt.get('confidence'))})",
+                pt=12, bold=True, style=body_s))
+        if applicable and inf:
+            inf_key = (inf.get("label") or "uncertain").lower()
+            story.append(text_flowable(
+                f"{s['infection'].get(inf_key, s['infection']['uncertain'])} "
+                f"({_pct(inf.get('confidence'))})",
+                pt=12, bold=True, style=body_s))
 
         story.append(text_flowable(s["next_heading"], pt=13, bold=True,
                                    color=(11, 17, 32), style=h2_s))
@@ -1022,10 +1192,43 @@ def generate_patient_summary_pdf(
 
         story.append(text_flowable(s["diff_heading"], pt=13, bold=True,
                                    color=(11, 17, 32), style=h2_s))
-        for d in (surg.get("differential") or [])[:3]:
-            simple = s["simple"][_simple_condition_key(d.get("condition", ""))]
-            story.append(text_flowable(
-                f"{'•' if not shaped else '-'} {simple} — {_pct(d.get('confidence'))}", pt=11.5, style=body_s))
+        if applicable:
+            for d in (surg.get("differential") or [])[:3]:
+                simple = s["simple"].get(_simple_condition_key(d.get("condition", "")),
+                                         s["simple"]["other"])
+                story.append(text_flowable(
+                    f"{'•' if not shaped else '-'} {simple} — {_pct(d.get('confidence'))}", pt=11.5, style=body_s))
+        else:
+            for d in (wt.get("top3") or [])[:3]:
+                name = s["wound_type"].get(d.get("label"), s["wound_type"]["uncertain"])
+                story.append(text_flowable(
+                    f"{'•' if not shaped else '-'} {name} — {_pct(d.get('confidence'))}", pt=11.5, style=body_s))
+
+        # Remedies: at most 4 short bullets to keep the 1-page limit.
+        remedies = surg.get("remedies") or {}
+        entry = remedies.get("entry") or {}
+        if entry:
+            gated = bool(entry.get("gated_seek_care_only") or remedies.get("gated_reason"))
+            bullets = []
+            if gated:
+                if entry.get("see_doctor"):
+                    bullets.append(entry["see_doctor"])
+            else:
+                for field in ("food_habits", "lifestyle", "dos", "donts"):
+                    if entry.get(field):
+                        bullets.append(entry[field][0])
+                if entry.get("see_doctor") and len(bullets) < 4:
+                    bullets.append(entry["see_doctor"])
+            bullets = bullets[:4]
+            if bullets:
+                story.append(text_flowable(s["remedies_heading"], pt=13, bold=True,
+                                           color=(11, 17, 32), style=h2_s))
+                for b in bullets:
+                    # Guidance body is English pending TA/HI clinician review.
+                    story.append(Paragraph(f"• {_esc(b)}", ParagraphStyle(
+                        "p_remedy", parent=body_s, fontSize=10, leading=13)))
+                if remedies.get("review_flag") or remedies.get("content_status") == "draft_for_clinician_review":
+                    story.append(text_flowable(s["remedies_review"], pt=9, style=small_s))
 
     story.append(text_flowable(s["redflags_heading"], pt=13, bold=True,
                                color=(153, 27, 27), style=h2_s))
@@ -1043,7 +1246,7 @@ def generate_patient_summary_pdf(
     ]))
     story.append(disc)
     story.append(Spacer(1, 0.25 * cm))
-    story.append(Paragraph(f"<b>{_esc(HONESTY_LINE)}</b>", small_s))
+    story.append(Paragraph(f"<b>{_esc(_honesty_line(surg))}</b>", small_s))
     if lang != "en":
         story.append(Paragraph(
             "Translation: machine-assisted, pending clinician review.", small_s))

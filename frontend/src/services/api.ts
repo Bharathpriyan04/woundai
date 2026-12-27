@@ -60,7 +60,51 @@ export interface AttributeResult {
   top3?: TopLabel[];
 }
 
+export interface WoundTypeResult extends HeadResult {
+  source?: 'probe' | 'head' | string;
+  model_version?: string;
+  display_label?: string;
+  low_reliability?: boolean;
+  note?: string;
+}
+
+export interface RemediesEntry {
+  key?: string;
+  wound_type?: string;
+  urgency?: string;
+  mode?: string;
+  gated_seek_care_only?: boolean;
+  gate_reason?: string;
+  food_habits?: string[];
+  lifestyle?: string[];
+  dos?: string[];
+  donts?: string[];
+  red_flags_same_day?: string[];
+  red_flags_emergency?: string[];
+  see_doctor?: string;
+  disclaimer?: string;
+  citation_ids?: string[];
+  display_label?: { en?: string; ta?: string; hi?: string; review_required?: boolean };
+}
+
+export interface RemediesSnapshot {
+  version?: string;
+  content_status?: string;
+  review_flag?: boolean;
+  display_note?: string;
+  condition_key?: string;
+  requested_wound_type?: string | null;
+  urgency_bucket?: string;
+  gated_reason?: string | null;
+  entry?: RemediesEntry;
+}
+
 export interface ClinicalFields {
+  wound_type?: WoundTypeResult | null;
+  remedies?: RemediesSnapshot | null;
+  surgical_heads_applicable?: boolean;
+  suppression_reason?: string | null;
+  wound_type_status?: string;
   infection_risk?: HeadResult | null;
   urgency?: UrgencyResult | null;
   healing_status?: HeadResult | null;
