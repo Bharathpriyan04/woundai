@@ -155,8 +155,10 @@ pytest tests/test_end_to_end.py -v
 
 ## Deployment
 
-See [docs/deployment.md](docs/deployment.md). In short: backend +
-PostgreSQL on Render via `render.yaml` (Docker; health check
+See [docs/deployment.md](docs/deployment.md). In short: backend on
+Render via `render.yaml` (Docker, free tier, ephemeral SQLite at
+`/tmp/woundai.db` — data resets on redeploy; set `DATABASE_URL` to an
+external PostgreSQL URL for persistence; health check
 `/api/v1/health`; set `CORS_ORIGINS` to your real frontend origin in the
 Render dashboard — it is `sync: false`, never committed; `DEMO_MODE`
 defaults to `false`), frontend on Vercel (`frontend/vercel.json`,
