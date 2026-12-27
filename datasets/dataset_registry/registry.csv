@@ -1,0 +1,12 @@
+id,name,image_count,wound_category,segmentation_masks,expert_annotations,longitudinal_info,license,access_status,source_url
+surgwound,"SurgWound (SurgWound-Bench)",686,"Postoperative surgical wounds",false,true,false,CC-BY-SA-4.0,requires_network_download,https://huggingface.co/datasets/xuxuxuxuxu/SurgWound
+redscar,"REDSCAR Post-Surgical Wound Dataset",394,"Postoperative abdominal surgical wounds (staples)",true,true,false,"UIB/IdISBa research terms (verify PDF)",requires_permission,https://redscar.uib.es/dataset.html
+azh_wound,"AZH Wound Segmentation Dataset",1109,"Chronic wounds / foot ulcers (auxiliary)",true,true,false,"Academic research use (verify repo)",requires_network_download,https://github.com/uwm-bigdata/wound-segmentation
+fuseg,"FUSeg (Foot Ulcer Segmentation Challenge)",1210,"Diabetic foot ulcers (auxiliary)",true,true,false,"Academic research use (verify terms)",requires_network_download,https://github.com/uwm-bigdata/wound-segmentation
+dfuc2020,"DFUC 2020",4000,"Diabetic foot ulcers",false,true,false,"Restricted EULA (non-commercial)",requires_permission,https://dfu-challenge.github.io/dfuc2020.html
+dfuc2021,"DFUC 2021",15683,"Diabetic foot ulcers",false,true,false,"Restricted EULA (non-commercial)",requires_permission,https://dfu-challenge.github.io/dfuc2021.html
+pi_net,"PI-Net / MIPI",unknown,"Pressure injuries",true,true,false,"Verify Zenodo record license",requires_verification,https://github.com/clare304/PI-Net
+piid,"PIID (Pressure Injury Image Dataset)",1091,"Pressure injuries (Stages 1-4)",false,true,false,"Paper CC BY 4.0 (verify repo)",requires_network_download,https://github.com/FU-MedicalAI/PIID
+kaggle_wound_seg_2760,"Wound Segmentation Images (Kaggle)",2760,"Mixed chronic/general wounds",true,mixed,false,"Kaggle terms + upstream attribution",requires_permission,https://www.kaggle.com/datasets/leoscode/wound-segmentation-images
+roboflow_basic_wound,"Basic Wound Classify (Roboflow)",unknown,"General wounds (exploratory)",false,false,false,"Verify Roboflow license",optional_exploratory,https://universe.roboflow.com/pujashree/basic-wound-classify-mpoys-dcqat-ydhc6
+synthetic_benchmark_local,"Synthetic Tissue-Patch Verification Benchmark",120,"Synthetic non-clinical phantom",true,false,true,"Internal MIT (testing only)",available_local,local://deep_learning/preprocessing/generate_synthetic_dataset.py

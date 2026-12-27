@@ -1,0 +1,109 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Phase 3: one Apple-like white-glass theme for the whole app — intro and
+   dashboard finally match. #f5f5f7 base, pastel teal/blue/violet mesh,
+   frosted white glass, ink text. Accessibility modes below still win. */
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #f5f5f7;
+  }
+
+  body {
+    background:
+      radial-gradient(ellipse 70% 45% at 15% -5%, rgba(45, 212, 191, 0.16), transparent 60%),
+      radial-gradient(ellipse 65% 45% at 85% 0%, rgba(167, 139, 250, 0.16), transparent 60%),
+      radial-gradient(ellipse 55% 40% at 55% 110%, rgba(96, 165, 250, 0.12), transparent 60%),
+      #f5f5f7;
+    background-attachment: fixed;
+    color: #1d1d1f;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  .high-contrast body,
+  body.high-contrast {
+    background: #000000 !important;
+    color: #ffffff !important;
+  }
+
+  body.high-contrast .glass-panel,
+  body.high-contrast header,
+  body.high-contrast .input-field {
+    background: #0a0a0a !important;
+    border-color: #38bdf8 !important;
+    color: #ffffff !important;
+  }
+
+  body.high-contrast [class*='text-slate-'] {
+    color: #ffffff !important;
+  }
+
+  .large-text {
+    font-size: 112%;
+  }
+
+  .reduced-motion * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@layer components {
+  .glass-panel {
+    @apply rounded-[1.75rem] border border-white/70 bg-white/70 shadow-[0_20px_50px_rgba(15,23,42,0.08)] backdrop-blur-xl;
+  }
+
+  .glass-panel-hover {
+    @apply glass-panel transition-all duration-300 hover:border-white hover:bg-white/85 hover:shadow-[0_24px_60px_rgba(15,23,42,0.12)];
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-r from-teal-500 via-blue-600 to-violet-600
+           px-5 py-2.5 text-sm font-semibold text-white shadow-[0_14px_34px_rgba(37,99,235,0.28)]
+           transition-all duration-300 hover:scale-[1.02] hover:shadow-[0_18px_42px_rgba(37,99,235,0.36)]
+           active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-full border border-slate-900/10 bg-white/70
+           px-4 py-2.5 text-sm font-medium text-slate-800 backdrop-blur-md
+           transition-all duration-300 hover:border-slate-900/20 hover:bg-white
+           disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .input-field {
+    @apply w-full rounded-2xl border border-slate-900/10 bg-white/80 px-3.5 py-2.5 text-sm text-slate-900
+           placeholder:text-slate-400 transition-all focus:border-blue-500/60 focus:outline-none focus:ring-2 focus:ring-blue-500/20;
+  }
+
+  .text-gradient {
+    @apply bg-gradient-to-r from-teal-600 via-blue-600 to-violet-600 bg-clip-text text-transparent;
+  }
+
+  .badge-pill {
+    @apply inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium;
+  }
+}
+
+/* Slim light scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #f5f5f7;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.18);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.32);
+}

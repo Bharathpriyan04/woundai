@@ -1,0 +1,275 @@
+"""SurgWound-trained multi-task inference (Phase 1 Day 5).
+
+EfficientNet-B0, 8 heads, exact albumentations clean preprocessing from
+training (Day 4: a PIL reimplementation halved urgency-red recall), 5-view
+TTA, per-head temperature calibration and abstention thresholds from
+trained_models/surgwound_v1/config.json. Decision-support only.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models import efficientnet_b0
+
+IMG_SIZE = 224
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+HEADS: Dict[str, List[str]] = {
+    "location": ["abdomen", "ankle", "facial", "manus", "patella", "cervical", "other", "uncertain"],
+    "closure": ["invisible", "sutures", "staples", "adhesives", "uncertain"],
+    "erythema": ["non_existent", "existent", "uncertain"],
+    "exudate": ["non_existent", "serous", "sanguineous", "purulent", "seropurulent", "uncertain"],
+    "edema": ["non_existent", "existent", "uncertain"],
+    "healing_status": ["healed", "not_healed"],
+    "infection_risk": ["low", "medium", "high"],
+    "urgency": ["green", "yellow", "red"],
+}
+WEAK_HEADS = {"exudate", "edema", "closure", "location"}
+DISCLAIMER = ("Educational decision-support prototype, not a diagnosis. "
+              "Seek clinician review for concerning signs.")
+URGENCY_ORDER = {"green": 0, "yellow": 1, "red": 2}
+URGENCY_GUIDANCE = {
+    "green": "Home care — keep monitoring, photograph again in 2 days.",
+    "yellow": "Clinic visit within 48 hours.",
+    "red": "Seek urgent/emergency care now.",
+    "uncertain": "We could not assess this photo reliably — retake in good light or contact your clinician.",
+}
+
+
+class SurgWoundNet(nn.Module):
+    """Mirrors training/train_surgwound.py MultiTaskWoundNet exactly."""
+
+    def __init__(self, dropout: float = 0.3):
+        super().__init__()
+        backbone = efficientnet_b0(weights=None)
+        self.features = backbone.features
+        self.pool = backbone.avgpool
+        feat_dim = backbone.classifier[1].in_features
+        self.dropout = nn.Dropout(dropout)
+        self.embedding = nn.Linear(feat_dim, 128)
+        self.heads = nn.ModuleDict({h: nn.Linear(feat_dim, len(c)) for h, c in HEADS.items()})
+
+    def forward(self, x):
+        f = self.pool(self.features(x)).flatten(1)
+        f = self.dropout(f)
+        logits = {h: head(f) for h, head in self.heads.items()}
+        emb = F.normalize(self.embedding(f), dim=1)
+        return logits, emb
+
+
+def clean_transform():
+    """EXACT training-time clean transform. Do not reimplement with PIL."""
+    import albumentations as A
+    from albumentations.pytorch import ToTensorV2
+
+    return A.Compose([
+        A.LongestMaxSize(IMG_SIZE),
+        A.PadIfNeeded(IMG_SIZE, IMG_SIZE, border_mode=0, fill=(114, 114, 114)),
+        A.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ToTensorV2(),
+    ])
+
+
+def retake_issues(quality: Dict) -> List[Dict]:
+    """Structured retake codes from the existing quality report dict."""
+    issues: List[Dict] = []
+    reasons = " ".join(quality.get("rejection_reasons") or []).lower()
+    warnings = " ".join(quality.get("warnings") or []).lower()
+    bright = float(quality.get("brightness_mean") or 0)
+    blur = float(quality.get("blur_score") or 0)
+    w, h = int(quality.get("width") or 0), int(quality.get("height") or 0)
+
+    def add(code, message, severity):
+        if code not in {i["code"] for i in issues}:
+            issues.append({"code": code, "message": message, "severity": severity})
+
+    # Very dark must block: Day 4 corruption curve, red/high recall -> 0.
+    if bright and bright < 40 or "too dark" in reasons:
+        add("too_dark", "Too dark — face a window or turn on a light, then retake.", "blocking")
+    elif bright and bright < 55 or "somewhat dark" in warnings:
+        add("too_dark", "A little dark — brighter, even light will help.", "warning")
+    if "overexposed" in reasons or "glare" in warnings:
+        add("glare", "Glare / washed out — avoid direct flash, angle the light softly.", "blocking" if "overexposed" in reasons else "warning")
+    if "blurry" in reasons or (blur and blur < 18):
+        add("blurry", "Blurry — hold steady, tap to focus on the wound, then retake.", "blocking")
+    elif "sharpness is low" in warnings:
+        add("blurry", "Slightly soft focus — hold steady and tap to focus.", "warning")
+    if w and h and min(w, h) < 160:
+        add("too_far", "Too far / too small — move closer so the wound fills the frame.", "blocking")
+    elif w and h and min(w, h) < 384:
+        add("too_far", "Move a little closer so the wound fills more of the frame.", "warning")
+    if "contrast" in reasons:
+        add("blank_or_obstructed", "Almost no detail visible — check the lens is uncovered.", "blocking")
+    return issues
+
+
+def _head_result(head: str, probs: np.ndarray, threshold: float) -> Dict:
+    classes = HEADS[head]
+    order = np.argsort(-probs)
+    top = int(order[0])
+    label, conf = classes[top], float(probs[top])
+    abstained = conf < threshold or label == "uncertain"
+    if head in WEAK_HEADS:
+        status = "uncertain" if abstained else "low_reliability"
+    else:
+        status = "uncertain" if abstained else "confident"
+    return {
+        "label": "uncertain" if abstained else label,
+        "predicted_label": label,
+        "confidence": round(conf, 4),
+        "calibrated": True,
+        "abstained": bool(abstained),
+        "status": status,
+        "reliability": "low" if head in WEAK_HEADS else "decision_support",
+        "top3": [{"label": classes[int(i)], "confidence": round(float(probs[int(i)]), 4)}
+                 for i in order[:3]],
+        "distribution": {c: round(float(p), 4) for c, p in zip(classes, probs)},
+    }
+
+
+def compose_differential(p: Dict[str, Dict[str, float]]) -> List[Dict]:
+    """Rule-composed, auditable differential from calibrated probabilities."""
+    inf = p["infection_risk"]
+    ery = p["erythema"].get("existent", 0.0)
+    pur = p["exudate"].get("purulent", 0.0) + p["exudate"].get("seropurulent", 0.0)
+    not_healed = p["healing_status"].get("not_healed", 0.0)
+    edema = p["edema"].get("existent", 0.0)
+    scores = [
+        ("Signs consistent with surgical site infection",
+         0.55 * (inf.get("medium", 0) + inf.get("high", 0)) + 0.25 * ery + 0.20 * pur,
+         [f"infection_risk medium+high {inf.get('medium',0)+inf.get('high',0):.2f}",
+          f"erythema existent {ery:.2f}", f"purulent exudate {pur:.2f}"]),
+        ("Normal inflammatory healing response",
+         0.5 * inf.get("low", 0) + 0.25 * edema + 0.25 * (1 - not_healed),
+         [f"infection_risk low {inf.get('low',0):.2f}", f"edema existent {edema:.2f}"]),
+        ("Delayed healing / dehiscence risk",
+         0.6 * not_healed + 0.4 * inf.get("high", 0),
+         [f"healing_status not_healed {not_healed:.2f}",
+          f"infection_risk high {inf.get('high',0):.2f}"]),
+    ]
+    total = sum(s for _, s, _ in scores) or 1.0
+    out = [{"condition": c, "confidence": round(s / total, 4), "supporting": sup}
+           for c, s, sup in scores]
+    return sorted(out, key=lambda d: -d["confidence"])
+
+
+class SurgWoundModel:
+    def __init__(self, models_dir: str | Path, device: Optional[torch.device] = None):
+        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        base = Path(models_dir) / "surgwound_v1"
+        self.checkpoint_path = Path(os.environ.get(
+            "SURGWOUND_CHECKPOINT", os.environ.get(
+                "SURGWOUND_MODEL_PATH", str(base / "final_best.pt"))))
+        self.config_path = Path(os.environ.get(
+            "SURGWOUND_CONFIG", str(base / "config.json")))
+        self.model: Optional[SurgWoundNet] = None
+        self.config: Dict = {}
+        self.status = "missing_checkpoint"
+        self._transform = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self.checkpoint_path.exists():
+            self.status = f"missing_checkpoint:{self.checkpoint_path}"
+            return
+        try:
+            ckpt = torch.load(self.checkpoint_path, map_location=self.device, weights_only=True)
+            model = SurgWoundNet().to(self.device)
+            model.load_state_dict(ckpt["state_dict"])
+            model.eval()
+            self.model = model
+            self.checkpoint_meta = {k: ckpt.get(k) for k in
+                                    ("epoch", "backbone", "img_size", "vocab", "trained_on")}
+            if self.config_path.exists():
+                self.config = json.loads(self.config_path.read_text(encoding="utf-8"))
+            self.status = "loaded"
+        except Exception as exc:  # graceful fallback, never crash backend
+            self.model = None
+            self.status = f"load_failed:{type(exc).__name__}:{exc}"
+
+    @property
+    def available(self) -> bool:
+        return self.model is not None
+
+    def _tensor(self, rgb: np.ndarray) -> torch.Tensor:
+        if self._transform is None:
+            self._transform = clean_transform()
+        return self._transform(image=rgb)["image"].unsqueeze(0).to(self.device)
+
+    @torch.no_grad()
+    def predict(self, rgb: np.ndarray, symptom_urgency: Optional[str] = None) -> Dict:
+        """rgb: HxWx3 uint8. Returns differential payload (Day 4 contract)."""
+        assert self.model is not None
+        views = [rgb, np.fliplr(rgb).copy(), np.flipud(rgb).copy()]
+        for angle in (10, -10):
+            m = cv2.getRotationMatrix2D((rgb.shape[1] / 2, rgb.shape[0] / 2), angle, 1.0)
+            views.append(cv2.warpAffine(rgb, m, (rgb.shape[1], rgb.shape[0]),
+                                        borderMode=cv2.BORDER_REPLICATE))
+        temps = self.config.get("temperatures", {})
+        thresholds = self.config.get("thresholds", {})
+        prob_sum: Dict[str, np.ndarray] = {}
+        emb_sum = None
+        for view in views:  # 5-view TTA, calibrated per view then averaged
+            logits, emb = self.model(self._tensor(view))
+            emb_sum = emb[0].cpu().numpy() if emb_sum is None else emb_sum + emb[0].cpu().numpy()
+            for head, lg in logits.items():
+                t = float(temps.get(head, 1.0))
+                probs = F.softmax(lg[0] / t, dim=0).cpu().numpy()
+                prob_sum[head] = probs if head not in prob_sum else prob_sum[head] + probs
+        probs = {h: v / len(views) for h, v in prob_sum.items()}
+        emb = emb_sum / len(views)
+        emb = emb / (np.linalg.norm(emb) + 1e-9)
+
+        heads = {h: _head_result(h, probs[h], float(thresholds.get(h, 0.5))) for h in HEADS}
+        prob_dicts = {h: heads[h]["distribution"] for h in HEADS}
+
+        # OOD embedding gate (SurgWound space; synthetic centroid incompatible)
+        ood_cfg = self.config.get("ood", {})
+        centroid = ood_cfg.get("centroid")
+        cos_sim, is_ood = None, False
+        if centroid:
+            cos_sim = float(emb @ np.asarray(centroid, dtype=np.float64))
+            is_ood = cos_sim < float(ood_cfg.get("similarity_threshold", 0.30))
+
+        urgency = dict(heads["urgency"])
+        model_label = urgency["predicted_label"]
+        displayed, source = model_label, "model"
+        if symptom_urgency in URGENCY_ORDER and URGENCY_ORDER[symptom_urgency] > URGENCY_ORDER[model_label]:
+            displayed, source = symptom_urgency, "symptoms"
+        elif symptom_urgency in URGENCY_ORDER and symptom_urgency == model_label:
+            source = "both"
+        urgency.update({"label": "uncertain" if urgency["abstained"] and source == "model" else displayed,
+                        "displayed_urgency": displayed, "source": source,
+                        "guidance": URGENCY_GUIDANCE[displayed if not urgency["abstained"] or source != "model" else "uncertain"]})
+
+        return {
+            "model_version": "surgwound-v1",
+            "trained_on": "SurgWound (480+69 images, CC-BY-SA 4.0)",
+            "model_status": self.status,
+            "is_synthetic_checkpoint": False,
+            "is_ood": bool(is_ood),
+            "ood_details": {"embedding_cosine_similarity": round(cos_sim, 4) if cos_sim is not None else None,
+                            "similarity_threshold": ood_cfg.get("similarity_threshold"),
+                            "gate": "surgwound_embedding_centroid",
+                            "note": ood_cfg.get("note", "Recalibrate with real non-wound photos.")},
+            "infection_risk": heads["infection_risk"],
+            "urgency": urgency,
+            "healing_status": heads["healing_status"],
+            "signs": {h: heads[h] for h in ("erythema", "exudate", "edema", "closure", "location")},
+            "heads": heads,
+            "differential": compose_differential(prob_dicts),
+            "plain_language_summary": (
+                f"Infection risk: {heads['infection_risk']['label']} "
+                f"({heads['infection_risk']['confidence']:.0%} calibrated confidence). "
+                f"Urgency: {displayed} — {URGENCY_GUIDANCE[displayed]}"),
+            "disclaimer": DISCLAIMER,
+        }

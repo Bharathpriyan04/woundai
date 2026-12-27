@@ -1,0 +1,40 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 libsm6 libxext6 libxrender1 libgomp1 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install lightweight CPU-only PyTorch wheels so Docker build stays fast & small
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.5.1 torchvision==0.20.1
+
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN grep -vE '^(torch|torchvision)' backend/requirements.txt > /tmp/req_nocuda.txt \
+    && pip install --no-cache-dir -r /tmp/req_nocuda.txt
+
+COPY backend ./backend
+COPY deep_learning ./deep_learning
+COPY datasets/dataset_registry ./datasets/dataset_registry
+COPY datasets/reports ./datasets/reports
+# Synthetic benchmark images are not in the repo (demo seeding only;
+# production runs DEMO_MODE=false).
+# Checkpoint binaries are not in git; they ship as GitHub Release assets
+# (tag models-v1) and are downloaded at image build time. config.json
+# (temperatures/thresholds) is in the repo. Albumentations (exact
+# training-time preprocessing) comes from backend/requirements.txt.
+COPY trained_models ./trained_models
+ARG MODEL_BASE_URL=https://github.com/Bharathpriyan04/woundai/releases/download/models-v1
+RUN mkdir -p trained_models/surgwound_v1 \
+    && curl -fL "$MODEL_BASE_URL/final_best.pt" -o trained_models/surgwound_v1/final_best.pt \
+    && curl -fL "$MODEL_BASE_URL/attribute_multitask.pt" -o trained_models/attribute_multitask.pt \
+    && curl -fL "$MODEL_BASE_URL/segmentation_unet.pt" -o trained_models/segmentation_unet.pt \
+    && curl -fL "$MODEL_BASE_URL/siamese_comparator.pt" -o trained_models/siamese_comparator.pt
+
+WORKDIR /app/backend
+ENV PYTHONUNBUFFERED=1
+ENV SURGWOUND_CHECKPOINT=/app/trained_models/surgwound_v1/final_best.pt
+EXPOSE 8000
+
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

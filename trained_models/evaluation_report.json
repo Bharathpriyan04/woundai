@@ -1,0 +1,338 @@
+{
+  "model_version": "wound-ai-v1.0.0-verification",
+  "trained_at_utc": "2026-12-19T04:39:48Z",
+  "device": "cpu",
+  "img_size": 128,
+  "training_seconds": 157.27,
+  "is_synthetic_benchmark": true,
+  "dataset_summary": {
+    "name": "Local Synthetic Tissue-Patch Verification Benchmark (non-clinical)",
+    "train_images": 84,
+    "validation_images": 16,
+    "test_images": 20,
+    "ood_images": 30,
+    "patient_grouped_split": true
+  },
+  "disclaimer": "These metrics were genuinely measured on the local synthetic verification benchmark to validate the PyTorch pipeline end-to-end. They do NOT represent clinical accuracy on real patient wounds (e.g. SurgWound, REDSCAR, FUSeg).",
+  "segmentation": {
+    "architecture": "WoundAttentionUNet (base_channels=16)",
+    "checkpoint": "segmentation_unet.pt",
+    "epochs_run": 14,
+    "best_val_dice": 0.9455,
+    "test_metrics": {
+      "dice": 0.906,
+      "iou": 0.8281,
+      "precision": 0.9074,
+      "recall": 0.9046
+    },
+    "history": {
+      "train_loss": [
+        0.732,
+        0.6754,
+        0.6549,
+        0.6397,
+        0.627,
+        0.6161,
+        0.6007,
+        0.5884,
+        0.5786,
+        0.5697,
+        0.5621,
+        0.5541,
+        0.555,
+        0.55
+      ],
+      "val_loss": [
+        0.7753,
+        0.7462,
+        0.7069,
+        0.6642,
+        0.6311,
+        0.5884,
+        0.5714,
+        0.5619,
+        0.548,
+        0.5439,
+        0.5461,
+        0.5231,
+        0.5217,
+        0.5184
+      ],
+      "val_dice": [
+        0.0,
+        0.0,
+        0.2628,
+        0.6434,
+        0.8176,
+        0.9393,
+        0.9254,
+        0.9455,
+        0.9291,
+        0.9364,
+        0.9239,
+        0.9359,
+        0.9164,
+        0.9072
+      ]
+    }
+  },
+  "attribute_analysis": {
+    "architecture": "MultiTaskWoundNet (compact_cnn, 128-d L2 embedding)",
+    "checkpoint": "attribute_multitask.pt",
+    "epochs_run": 20,
+    "best_val_mean_acc": 0.7604166666666666,
+    "test_task_metrics": {
+      "location": {
+        "accuracy": 0.15,
+        "macro_f1": 0.12,
+        "precision_macro": 0.1,
+        "recall_macro": 0.15
+      },
+      "closure_method": {
+        "accuracy": 0.65,
+        "macro_f1": 0.5519,
+        "precision_macro": 0.6,
+        "recall_macro": 0.5312
+      },
+      "erythema": {
+        "accuracy": 0.95,
+        "macro_f1": 0.9373,
+        "precision_macro": 0.9667,
+        "recall_macro": 0.9167
+      },
+      "exudate": {
+        "accuracy": 0.85,
+        "macro_f1": 0.6322,
+        "precision_macro": 0.6042,
+        "recall_macro": 0.6667
+      },
+      "edema": {
+        "accuracy": 1.0,
+        "macro_f1": 1.0,
+        "precision_macro": 1.0,
+        "recall_macro": 1.0
+      },
+      "appearance": {
+        "accuracy": 0.85,
+        "macro_f1": 0.8704,
+        "precision_macro": 0.9091,
+        "recall_macro": 0.875
+      }
+    },
+    "confusion_matrices": {
+      "location": [
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          1,
+          3,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          4,
+          0
+        ],
+        [
+          7,
+          1,
+          0,
+          0,
+          0
+        ],
+        [
+          2,
+          2,
+          0,
+          0,
+          0
+        ]
+      ],
+      "closure_method": [
+        [
+          6,
+          2,
+          0,
+          0
+        ],
+        [
+          0,
+          3,
+          4,
+          1
+        ],
+        [
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0,
+          4
+        ]
+      ],
+      "erythema": [
+        [
+          14,
+          0
+        ],
+        [
+          1,
+          5
+        ]
+      ],
+      "exudate": [
+        [
+          13,
+          0,
+          0
+        ],
+        [
+          3,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          4
+        ]
+      ],
+      "edema": [
+        [
+          16,
+          0
+        ],
+        [
+          0,
+          4
+        ]
+      ],
+      "appearance": [
+        [
+          8,
+          0,
+          0
+        ],
+        [
+          0,
+          4,
+          0
+        ],
+        [
+          3,
+          0,
+          5
+        ]
+      ]
+    },
+    "ood_metrics": {
+      "train_sim_mean": 0.6898,
+      "train_sim_std": 0.2492,
+      "similarity_threshold": 0.32,
+      "entropy_threshold": 0.98,
+      "max_prob_threshold": 0.48,
+      "ood_samples_tested": 30,
+      "ood_rejected_count": 0,
+      "ood_rejection_rate": 0.0,
+      "id_test_false_reject_rate": 0.2
+    },
+    "history": {
+      "train_loss": [
+        6.1803,
+        4.9853,
+        4.4899,
+        4.2963,
+        4.4003,
+        3.9632,
+        3.7361,
+        3.5448,
+        3.4434,
+        3.1119,
+        3.117,
+        2.8866,
+        2.8889,
+        2.856,
+        2.9994,
+        2.9858,
+        2.5871,
+        2.5367,
+        2.5748,
+        2.5132
+      ],
+      "val_loss": [
+        6.3003,
+        6.2605,
+        6.8704,
+        7.248,
+        5.6453,
+        4.6946,
+        4.3688,
+        4.5404,
+        4.1637,
+        4.0758,
+        4.0409,
+        4.0004,
+        3.954,
+        4.1131,
+        4.18,
+        4.0928,
+        4.0492,
+        3.9916,
+        3.9449,
+        3.9404
+      ],
+      "val_mean_acc": [
+        0.5625,
+        0.5833,
+        0.5521,
+        0.5,
+        0.5625,
+        0.625,
+        0.6771,
+        0.6562,
+        0.7083,
+        0.6771,
+        0.6979,
+        0.7083,
+        0.7604,
+        0.7396,
+        0.75,
+        0.75,
+        0.75,
+        0.7604,
+        0.7604,
+        0.7604
+      ]
+    }
+  },
+  "siamese_comparison": {
+    "architecture": "SiameseWoundComparator (64-d shared encoder)",
+    "checkpoint": "siamese_comparator.pt",
+    "train_pairs": 63,
+    "test_pairs": 15,
+    "test_change_detection_acc": 0.8,
+    "mean_test_cosine_similarity": 0.3068,
+    "note": "Measures visual/area change only; NOT a validated clinical healing-date predictor."
+  },
+  "composite_ood_gate": {
+    "id_test_total": 20,
+    "id_test_accepted": 16,
+    "id_test_false_reject_rate": 0.2,
+    "ood_total": 30,
+    "ood_rejected": 30,
+    "ood_rejection_rate": 1.0
+  }
+}

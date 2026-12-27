@@ -1,0 +1,204 @@
+# WoundAI — Deep Learning-Based Intelligent Surgical Wound Monitoring System
+
+Postoperative surgical-wound monitoring from patient smartphone photos:
+segmentation overlay, structured wound attributes, infection-risk and
+urgency estimation, a calibrated top-3 differential, longitudinal change
+comparison, and doctor-ready PDF reports.
+
+> **IMPORTANT MEDICAL DISCLAIMER:** WoundAI is an educational research
+> prototype and clinical decision-support concept. It is **NOT** a medical
+> diagnosis, prescription, or confirmation of wound healing, and it is not
+> approved for public or clinical use. Always consult a qualified
+> healthcare professional for medical decisions. Reported symptoms always
+> override a reassuring image analysis.
+
+## What it does
+
+- **Photo quality gate with retake guidance** — blurry, very dark,
+  overexposed, or non-wound photos are blocked or flagged with structured,
+  patient-friendly instructions ("too dark — face a window or turn on a
+  light") in English, Tamil, and Hindi, instead of producing a guess.
+- **Real-data attribute model (`surgwound-v1`)** — EfficientNet-B0
+  multi-task network with 8 heads (location, closure, erythema, exudate,
+  edema, healing status, **infection risk**, **urgency**), trained with
+  rough-photo augmentation (blur, glare/shadow, angle/perspective, JPEG
+  compression, lighting and skin-tone shifts), 5-view test-time
+  augmentation, per-head temperature calibration, and abstention:
+  low-confidence heads report **"uncertain"** rather than a forced label.
+- **Differential ("related possibilities")** — a transparent, rule-composed
+  top-3 list (e.g. normal healing vs delayed healing vs signs consistent
+  with infection) with calibrated probabilities and supporting signs.
+  Displayed urgency is `max(model urgency, symptom-questionnaire urgency)`:
+  the model can escalate, never de-escalate below reported symptoms.
+- **Assistive overlays** — Attention U-Net segmentation, Grad-CAM heatmap,
+  and a Siamese longitudinal comparator. These are still trained on a
+  synthetic benchmark (see Limitations) and are visual aids only.
+- **Reports** — 5-page clinician PDF (urgency banner, infection risk,
+  differential, quality score, QR code, clinician notes) plus a 1-page
+  patient summary with traffic-light urgency and next steps, in English,
+  Tamil, or Hindi.
+- **Roles & privacy** — FastAPI + SQLAlchemy + JWT RBAC
+  (patient/doctor/admin), bcrypt hashing, EXIF stripping, auth-gated
+  private artifacts, audit logs. SQLite locally, PostgreSQL in deployment.
+- **Multilingual, accessible UI** — React 18 + TypeScript + Vite +
+  Tailwind, Three.js/React Three Fiber, GSAP, Framer Motion;
+  English/Tamil/Hindi; reduced-motion, high-contrast, and large-text modes.
+
+## Honest results (real data)
+
+The attribute model is trained and evaluated on **SurgWound** (686 real
+postoperative wound images; official 480 train / 69 val / 137 test split;
+zero cross-split duplicate leakage found in audit). Labels were parsed
+from the dataset's report text and validated against the published
+distribution.
+
+| Metric | Result |
+|---|---|
+| 5-fold CV mean macro-F1 (8 heads, train+val) | **0.438 ± 0.024** |
+| Official test mean macro-F1 (n=137) | **0.423** (0.432 with TTA) |
+| Urgency (test) | accuracy 0.832, macro-F1 0.658, red recall 4/4 (tiny n — wide confidence interval) |
+| Infection risk (test) | accuracy 0.832, macro-F1 0.624, high recall 3/5 |
+| Healing status (test) | macro-F1 0.668 |
+| Calibration (ECE, after temperature scaling) | infection 0.135 → 0.065, urgency 0.126 → 0.081 |
+| Abstention | urgency answers ~90% of cases and never confidently misses a red (predicted-or-abstained = 100% on test); infection selective accuracy 0.926 at ~69% coverage |
+| Rough-photo robustness | performance holds through moderate blur/glare/compression/rotation and degrades at extremes; very dark photos are blocked by the quality gate |
+
+**Weak heads, labelled as such in the UI and reports:** exudate
+(macro-F1 0.159), edema (0.265), closure (0.241), and location (0.325)
+mostly predict the majority class and are presented as
+low-reliability/uncertain. Earlier synthetic-benchmark numbers
+(e.g. Dice 0.906, erythema 95%) were non-clinical verification only and
+are **not** performance claims; the synthetic-trained segmentation /
+Grad-CAM / comparator modules remain assistive overlays.
+
+## Local quick start
+
+Project root on the development machine: `D:\DL project`
+(adjust paths to wherever you cloned/copied it).
+
+### Backend (FastAPI + PyTorch)
+
+```powershell
+cd "D:\DL project\backend"
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Health check: `http://127.0.0.1:8000/api/v1/health` ·
+OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+The SurgWound checkpoint is loaded from
+`trained_models\surgwound_v1\final_best.pt` (override with the
+`SURGWOUND_CHECKPOINT` environment variable). If it is missing, the
+backend falls back gracefully and reports the model status in
+`/api/v1/health`.
+
+### Frontend (React + Vite)
+
+```powershell
+cd "D:\DL project\frontend"
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`.
+
+### Local demo mode
+
+Demo accounts are seeded only when `DEMO_MODE=true` (the local default).
+Create your own accounts through the register flow, or enable demo mode
+locally and check the seed code for the demo users — **demo credentials
+are intentionally not published in this README, and demo mode must stay
+off (`DEMO_MODE=false`) in any public deployment** (`render.yaml`
+already defaults it off).
+
+### Tests
+
+```powershell
+cd "D:\DL project"
+pytest tests/test_surgwound_integration.py tests/test_pdf_reports.py -q
+cd frontend; npm test; npm run build
+```
+
+### Docker Compose (local)
+
+```powershell
+cd "D:\DL project"
+docker compose up --build
+```
+
+Frontend `http://localhost:5173`, backend `http://localhost:8000`.
+Compose defaults are for local development only (demo mode on, localhost
+CORS); override `DEMO_MODE` / `CORS_ORIGINS` for anything public.
+
+## Training reproducibility
+
+- **SurgWound attribute model:** self-downloading Colab notebook
+  (T4 GPU → Run all: rough-photo augmentation ablation + 5-fold CV +
+  final official-test evaluation, ~1.5–2.5 h). It downloads the three
+  `*_report.json` files (~55 MB) from Hugging Face
+  (`xuxuxuxuxu/SurgWound`), parses labels, and trains EfficientNet-B0 at
+  224×224 with class-weighted loss (infection/urgency heads weighted ×2).
+  Keep the resulting `final_best.pt` + results archive; place the
+  checkpoint at `trained_models\surgwound_v1\final_best.pt` with its
+  `config.json` (temperatures/thresholds).
+- **Synthetic benchmark pipeline** (segmentation/comparator verification
+  only, non-clinical):
+
+```powershell
+cd "D:\DL project"
+python -m deep_learning.preprocessing.generate_synthetic_dataset
+python -m deep_learning.preprocessing.pipeline
+python -m deep_learning.training.train_all
+pytest tests/test_end_to_end.py -v
+```
+
+## Deployment
+
+See [docs/deployment.md](docs/deployment.md). In short: backend +
+PostgreSQL on Render via `render.yaml` (Docker; health check
+`/api/v1/health`; set `CORS_ORIGINS` to your real frontend origin in the
+Render dashboard — it is `sync: false`, never committed; `DEMO_MODE`
+defaults to `false`), frontend on Vercel (`frontend/vercel.json`,
+`VITE_API_URL` pointing at the backend). The Docker image copies
+`trained_models/` in, so `final_best.pt` (~17 MB) ships inside the image
+built from this repository — ensure it is present in the deploy context.
+
+## Dataset attribution
+
+SurgWound is used under **CC-BY-SA 4.0** (attribution + share-alike):
+Xu et al., SurgWound-Bench, *npj Digital Medicine* 2026,
+doi:10.1038/s41746-026-02791-3 (arXiv:2508.15189); dataset:
+https://huggingface.co/datasets/xuxuxuxuxu/SurgWound. Images are
+social-media-sourced and surgeon-annotated; no patient IDs or skin-tone
+metadata are provided, which limits subgroup analysis. A registry of 10
+candidate wound datasets with licenses/access status is maintained in
+`datasets/dataset_registry/`.
+
+## Limitations & pending work
+
+- Decision-support prototype for demo/viva only — **not** for public or
+  clinical use.
+- OOD gate threshold is provisional (tuned on synthetic non-wound inputs);
+  recalibration with ~50 real rough/non-wound phone photos is pending.
+- External validation pending: REDSCAR (394 real patient smartphone
+  photos) access is email-request only and not yet granted; it would also
+  enable real-mask segmentation fine-tuning.
+- Tamil/Hindi strings added with the differential/report features are
+  machine-assisted and pending clinician/native review (the patient PDF
+  says so).
+- Segmentation, Grad-CAM, and longitudinal comparator remain
+  synthetic-trained assistive overlays; pixel area is uncalibrated
+  (no scale marker), so area trends are relative only.
+- Weak attribute heads (exudate/edema/closure/location) need more data
+  before they can be presented as reliable.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Dataset survey & citations](docs/dataset_survey.md)
+- [API documentation](docs/API_documentation.md)
+- [Deployment guide (Render + Vercel)](docs/deployment.md)
+- [Academic report](docs/academic_report.md) — note: its metrics section
+  describes the earlier synthetic benchmark; see "Honest results" above
+  for current real-data numbers.

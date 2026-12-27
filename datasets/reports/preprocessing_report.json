@@ -1,0 +1,57 @@
+{
+  "source_dir": "D:\\DL Project\\wound-ai-platform\\datasets\\raw\\additional\\synthetic_benchmark",
+  "is_synthetic": true,
+  "original_image_count": 120,
+  "valid_image_count": 120,
+  "rejected_image_count": 0,
+  "difficult_but_valid_count": 2,
+  "exact_duplicate_count": 0,
+  "near_duplicate_count": 21,
+  "mask_available_count": 120,
+  "missing_label_count": 0,
+  "ood_verification_count": 30,
+  "split_distribution": {
+    "train": 84,
+    "validation": 16,
+    "test": 20
+  },
+  "patient_split_counts": {
+    "train": 21,
+    "validation": 4,
+    "test": 5
+  },
+  "leakage_check_passed": true,
+  "class_distribution": {
+    "location": {
+      "abdomen": 24,
+      "ankle": 24,
+      "cervical": 24,
+      "other": 24,
+      "patella": 24
+    },
+    "closure_method": {
+      "adhesives": 28,
+      "invisible": 28,
+      "staples": 32,
+      "sutures": 32
+    },
+    "erythema": {
+      "existent": 31,
+      "non_existent": 89
+    },
+    "exudate": {
+      "non_existent": 89,
+      "purulent": 16,
+      "serous": 15
+    },
+    "edema": {
+      "existent": 16,
+      "non_existent": 104
+    },
+    "appearance": {
+      "elevated_erythema": 32,
+      "granulating_surface": 28,
+      "incision_closed": 60
+    }
+  }
+}
